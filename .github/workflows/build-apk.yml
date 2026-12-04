@@ -1,0 +1,151 @@
+name: Build & Publish APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "APK variant to generate"
+        required: true
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+          - both
+      publish_release:
+        description: "Publish generated APK to GitHub Releases"
+        required: false
+        default: false
+        type: boolean
+      run_tests:
+        description: "Run CarPhysics unit tests before building APK"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Generate Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Gradle wrapper & signing keystore
+        run: |
+          chmod +x ./gradlew
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated fresh debug.keystore"
+          fi
+          mkdir -p build-artifacts
+
+      - name: Configure optional environment secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
+            echo "Wrote .env from GEMINI_API_KEY secret"
+          fi
+
+      - name: Run unit tests
+        if: inputs.run_tests == true
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.CarPhysicsTest" --no-daemon
+
+      - name: Build Debug APK
+        if: inputs.build_type != 'release'
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon
+          cp -f app/build/outputs/apk/debug/app-debug.apk build-artifacts/ApexDrive-debug.apk
+
+      - name: Build Release APK (optional)
+        if: inputs.build_type == 'release' || inputs.build_type == 'both' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            if [ "${{ inputs.build_type }}" = "release" ]; then
+              echo "::error::Missing RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, or RELEASE_KEY_PASSWORD GitHub Secrets."
+              exit 1
+            fi
+            echo "Release signing secrets not set; skipping release APK and keeping debug APK."
+            exit 0
+          fi
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release-keystore.jks"
+          KEYSTORE_PATH="$RUNNER_TEMP/release-keystore.jks" ./gradlew :app:assembleRelease --no-daemon
+          cp -f app/build/outputs/apk/release/app-release.apk build-artifacts/ApexDrive-release.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApexDrive-APK-${{ github.run_number }}
+          path: build-artifacts/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish to GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            TITLE="Apex Drive ${TAG}"
+          else
+            TAG="build-${{ github.run_number }}"
+            TITLE="Apex Drive Build #${{ github.run_number }}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build-artifacts/*.apk --clobber
+          else
+            gh release create "$TAG" build-artifacts/*.apk \
+              --title "$TITLE" \
+              --notes "Automated Android APK build from commit ${{ github.sha }}."
+          fi
+
+      - name: Write build summary
+        run: |
+          echo "### Apex Drive APK Build Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          ls -lh build-artifacts/*.apk | awk '{print "- `" $9 "` (" $5 ")"}' >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Apex Drive</string>
+    <string name="cd_camera_mode">Switch camera angle</string>
+    <string name="cd_control_mode">Switch steering controls</string>
+    <string name="cd_mute_audio">Toggle engine audio</string>
+    <string name="cd_reset_car">Reset car to origin</string>
+    <string name="cd_open_tuning">Open garage and vehicle setup</string>
+    <string name="cd_open_settings">Open game settings</string>
+    <string name="cd_steer_left">Steer left</string>
+    <string name="cd_steer_right">Steer right</string>
+    <string name="cd_gas_pedal">Throttle pedal</string>
+    <string name="cd_brake_pedal">Brake and reverse pedal</string>
+    <string name="cd_handbrake">Handbrake drift</string>
+    <string name="cd_calibrate_tilt">Re-center tilt steering</string>
+    <string name="cd_exit_car">Get out of car</string>
+    <string name="cd_enter_car">Get into car</string>
+    <string name="cd_summon_car">Summon selected car</string>
+    <string name="cd_char_walk">Walk forward</string>
+    <string name="cd_char_run">Run forward</string>
+    <string name="cd_char_turn_left">Turn left</string>
+    <string name="cd_char_turn_right">Turn right</string>
+    <string name="cd_open_world_builder">Open world builder</string>
+    <string name="cd_open_weapon_wheel">Open weapon wheel</string>
+    <string name="cd_weapon_fire">Fire equipped weapon</string>
+    <string name="cd_weapon_reload">Reload weapon</string>
+    <string name="cd_char_jump">Jump</string>
+</resources>

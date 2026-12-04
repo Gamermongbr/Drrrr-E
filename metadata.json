@@ -1,0 +1,6 @@
+{
+  "name": "Apex Drive",
+  "description": "Open 3D proving ground racing testbed with realistic vehicle dynamics, drift physics, and responsive mobile controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
