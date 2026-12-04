@@ -24,13 +24,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Apartment
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Save
+import com.example.ui.theme.AppIcons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -185,7 +181,7 @@ fun WorldFileSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FileActionButton(
-                    icon = Icons.Rounded.Save,
+                    icon = AppIcons.Save,
                     label = "SAVE MAP",
                     accent = ThrottleEmerald,
                     tag = "save_map_local_button",
@@ -193,7 +189,7 @@ fun WorldFileSheet(
                     onClick = { onSaveToAppLibrary(nameInput) }
                 )
                 FileActionButton(
-                    icon = Icons.Rounded.FileUpload,
+                    icon = AppIcons.FileUpload,
                     label = "EXPORT FILE",
                     accent = ApexCyan,
                     tag = "export_map_file_button",
@@ -201,7 +197,7 @@ fun WorldFileSheet(
                     onClick = { onExportDeviceFile(nameInput) }
                 )
                 FileActionButton(
-                    icon = Icons.Rounded.FileDownload,
+                    icon = AppIcons.FileDownload,
                     label = "LOAD FILE",
                     accent = ApexOrange,
                     tag = "import_map_file_button",
@@ -225,7 +221,7 @@ fun WorldFileSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Apartment,
+                    imageVector = AppIcons.Apartment,
                     contentDescription = "Load sample test buildings block",
                     tint = ApexOrange,
                     modifier = Modifier.size(20.dp)
@@ -264,7 +260,7 @@ fun WorldFileSheet(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
+                            imageVector = AppIcons.FolderOpen,
                             contentDescription = null,
                             tint = MutedSlate,
                             modifier = Modifier.size(28.dp)

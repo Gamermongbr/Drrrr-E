@@ -288,9 +288,9 @@ class CarPhysicsTest {
                 val magic = String(headerBytes, Charsets.US_ASCII)
                 assertTrue(
                     "Unexpected car magic '$magic' for ${preset.name}",
-                    magic == "F50B" || magic == "CAR2"
+                    magic == "F50B" || magic == "CAR2" || magic == "CAR3"
                 )
-                if (magic == "CAR2") {
+                if (magic == "CAR2" || magic == "CAR3") {
                     val rest = ByteArray(9 * 4)
                     rawIn.readFully(rest)
                     val bb = ByteBuffer.wrap(rest).order(ByteOrder.LITTLE_ENDIAN)

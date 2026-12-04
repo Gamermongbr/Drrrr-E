@@ -28,31 +28,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.automirrored.rounded.Redo
-import androidx.compose.material.icons.automirrored.rounded.Undo
-import androidx.compose.material.icons.rounded.AddRoad
-import androidx.compose.material.icons.rounded.Apartment
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Construction
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
-import androidx.compose.material.icons.rounded.DirectionsCar
-import androidx.compose.material.icons.rounded.EditRoad
-import androidx.compose.material.icons.rounded.Flag
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.GridOn
-import androidx.compose.material.icons.rounded.HomeWork
-import androidx.compose.material.icons.rounded.OpenWith
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Straighten
-import androidx.compose.material.icons.rounded.UploadFile
-import androidx.compose.material.icons.rounded.ViewInAr
-import androidx.compose.material.icons.rounded.CloudDownload
+import com.example.ui.theme.AppIcons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
@@ -856,7 +834,7 @@ fun WorldBuilderOverlay(
                     modifier = Modifier.padding(start = 2.dp)
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.EditRoad,
+                    icon = AppIcons.EditRoad,
                     label = "Roads",
                     selected = state.builderTool == BuilderTool.DRAW_ROAD,
                     accent = ApexCyan,
@@ -864,7 +842,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.DRAW_ROAD) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.Apartment,
+                    icon = AppIcons.Apartment,
                     label = "Buildings",
                     selected = state.builderTool == BuilderTool.PLACE_BUILDING,
                     accent = ApexOrange,
@@ -872,7 +850,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.PLACE_BUILDING) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.ViewInAr,
+                    icon = AppIcons.ViewInAr,
                     label = "3D GLB",
                     selected = state.builderTool == BuilderTool.IMPORT_GLB,
                     accent = ApexCyan,
@@ -880,7 +858,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.IMPORT_GLB) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.Flag,
+                    icon = AppIcons.Flag,
                     label = "Car Spawn",
                     selected = state.builderTool == BuilderTool.SET_SPAWN,
                     accent = ThrottleEmerald,
@@ -888,7 +866,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.SET_SPAWN) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.AutoFixHigh,
+                    icon = AppIcons.AutoFixHigh,
                     label = "Upgrade",
                     selected = state.builderTool == BuilderTool.UPGRADE_ROAD,
                     accent = ThrottleEmerald,
@@ -896,7 +874,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.UPGRADE_ROAD) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.Construction,
+                    icon = AppIcons.Construction,
                     label = "Bulldoze",
                     selected = state.builderTool == BuilderTool.BULLDOZE,
                     accent = BrakeCrimson,
@@ -904,7 +882,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.BULLDOZE) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.OpenWith,
+                    icon = AppIcons.OpenWith,
                     label = "Camera",
                     selected = state.builderTool == BuilderTool.PAN_MAP,
                     accent = SignalAmber,
@@ -912,7 +890,7 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.PAN_MAP) }
                 )
                 BuilderToolButton(
-                    icon = Icons.Rounded.FolderOpen,
+                    icon = AppIcons.FolderOpen,
                     label = "Files/Save",
                     selected = state.isWorldFileSheetOpen,
                     accent = ApexOrange,
@@ -921,7 +899,7 @@ fun WorldBuilderOverlay(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     SmallSquareIconButton(
-                        icon = Icons.AutoMirrored.Rounded.Undo,
+                        icon = AppIcons.Undo,
                         contentDescription = "Undo step",
                         tint = if (state.canUndo) CrispWhite else MutedSlate.copy(alpha = 0.45f),
                         tag = "builder_undo_button",
@@ -929,7 +907,7 @@ fun WorldBuilderOverlay(
                         onClick = onUndo
                     )
                     SmallSquareIconButton(
-                        icon = Icons.AutoMirrored.Rounded.Redo,
+                        icon = AppIcons.Redo,
                         contentDescription = "Redo step",
                         tint = if (state.canRedo) CrispWhite else MutedSlate.copy(alpha = 0.45f),
                         tag = "builder_redo_button",
@@ -954,14 +932,14 @@ fun WorldBuilderOverlay(
                 horizontalAlignment = Alignment.End
             ) {
                 BuilderActionPill(
-                    icon = Icons.Rounded.DirectionsCar,
+                    icon = AppIcons.DirectionsCar,
                     label = "DRIVE HERE",
                     accent = ThrottleEmerald,
                     tag = "builder_drive_here_button",
                     onClick = onDriveHere
                 )
                 BuilderActionPill(
-                    icon = Icons.Rounded.Public,
+                    icon = AppIcons.Public,
                     label = "TEST TRACK",
                     accent = MutedSlate,
                     tag = "builder_test_track_button",
@@ -982,7 +960,7 @@ fun WorldBuilderOverlay(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 SnapToggleChip(
-                    icon = Icons.Rounded.AddRoad,
+                    icon = AppIcons.AddRoad,
                     label = "Snap",
                     enabled = state.snapConfig.snapToRoads,
                     accent = ThrottleEmerald,
@@ -990,7 +968,7 @@ fun WorldBuilderOverlay(
                     onClick = onToggleSnapRoads
                 )
                 SnapToggleChip(
-                    icon = Icons.Rounded.Straighten,
+                    icon = AppIcons.Straighten,
                     label = "45°",
                     enabled = state.snapConfig.snapAngle,
                     accent = ApexCyan,
@@ -998,7 +976,7 @@ fun WorldBuilderOverlay(
                     onClick = onToggleSnapAngle
                 )
                 SnapToggleChip(
-                    icon = Icons.Rounded.GridOn,
+                    icon = AppIcons.GridOn,
                     label = "Grid",
                     enabled = state.snapConfig.snapToGrid,
                     accent = SignalAmber,
@@ -1006,7 +984,7 @@ fun WorldBuilderOverlay(
                     onClick = onToggleSnapToGrid
                 )
                 SnapToggleChip(
-                    icon = Icons.Rounded.HomeWork,
+                    icon = AppIcons.HomeWork,
                     label = "Curb",
                     enabled = state.snapConfig.snapBuildingToRoad,
                     accent = ApexOrange,
@@ -1033,14 +1011,14 @@ fun WorldBuilderOverlay(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     BuilderTogglePill(
-                        icon = if (pan3dMode) Icons.Rounded.OpenWith else Icons.Rounded.ViewInAr,
+                        icon = if (pan3dMode) AppIcons.OpenWith else AppIcons.ViewInAr,
                         label = if (pan3dMode) "3D PAN" else "3D ORBIT",
                         accent = if (pan3dMode) ApexCyan else ApexOrange,
                         tag = "toggle_3d_move_orbit",
                         onClick = { pan3dMode = !pan3dMode }
                     )
                     BuilderTogglePill(
-                        icon = Icons.Rounded.CenterFocusStrong,
+                        icon = AppIcons.CenterFocusStrong,
                         label = "CENTER 3D",
                         accent = CrispWhite,
                         tag = "reset_3d_view_button",
@@ -1239,7 +1217,7 @@ private fun StepMovePad(
         }
 
         StepArrowBtn(
-            icon = Icons.Rounded.ArrowUpward,
+            icon = AppIcons.ArrowUpward,
             cd = "Step forward in 3D view",
             tag = "step_forward_button",
             onClick = { onStepRelative(stepSizeMeters, 0f) }
@@ -1252,7 +1230,7 @@ private fun StepMovePad(
                 onClick = { onStepRelative(0f, -stepSizeMeters) }
             )
             StepArrowBtn(
-                icon = Icons.Rounded.ArrowDownward,
+                icon = AppIcons.ArrowDownward,
                 cd = "Step backward in 3D view",
                 tag = "step_backward_button",
                 onClick = { onStepRelative(-stepSizeMeters, 0f) }
@@ -1347,7 +1325,7 @@ private fun BuildingCustomizerPanel(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
+                            imageVector = AppIcons.ContentCopy,
                             contentDescription = "Duplicate building",
                             tint = ApexCyan,
                             modifier = Modifier.size(14.dp)
@@ -1735,7 +1713,7 @@ private fun GlbModelManagerPanel(
                             .testTag("duplicate_glb_button"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate 3D GLB", tint = ApexCyan, modifier = Modifier.size(14.dp))
+                        Icon(AppIcons.ContentCopy, contentDescription = "Duplicate 3D GLB", tint = ApexCyan, modifier = Modifier.size(14.dp))
                     }
                     Box(
                         modifier = Modifier
@@ -1770,7 +1748,7 @@ private fun GlbModelManagerPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                Icon(Icons.Rounded.UploadFile, contentDescription = "Import local GLB or ZIP", tint = CrispWhite, modifier = Modifier.size(14.dp))
+                Icon(AppIcons.UploadFile, contentDescription = "Import local GLB or ZIP", tint = CrispWhite, modifier = Modifier.size(14.dp))
                 Text(
                     text = " FILE .GLB/.ZIP",
                     fontSize = 9.sp,
@@ -1792,7 +1770,7 @@ private fun GlbModelManagerPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                Icon(Icons.Rounded.CloudDownload, contentDescription = "Import GLB from URL", tint = CrispWhite, modifier = Modifier.size(14.dp))
+                Icon(AppIcons.CloudDownload, contentDescription = "Import GLB from URL", tint = CrispWhite, modifier = Modifier.size(14.dp))
                 Text(
                     text = " URL",
                     fontSize = 9.sp,
@@ -2002,7 +1980,7 @@ private fun GlbModelManagerPanel(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Shield,
+                            imageVector = AppIcons.Shield,
                             contentDescription = "Collision Mode",
                             tint = if (isSolid) ApexOrange else ThrottleEmerald,
                             modifier = Modifier.size(13.dp)

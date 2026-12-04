@@ -25,12 +25,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeveloperMode
-import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SportsEsports
+import com.example.ui.theme.AppIcons
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,10 +76,10 @@ import com.example.ui.theme.ThrottleEmerald
 import kotlin.math.roundToInt
 
 private enum class SettingsTab(val label: String, val icon: ImageVector) {
-    DISPLAY("DISPLAY", Icons.Rounded.Monitor),
-    GRAPHICS("GRAPHICS", Icons.Rounded.AutoAwesome),
-    CONTROLS("CONTROLS", Icons.Rounded.SportsEsports),
-    DEVELOPER("DEVELOPER", Icons.Rounded.DeveloperMode)
+    DISPLAY("DISPLAY", AppIcons.Monitor),
+    GRAPHICS("GRAPHICS", AppIcons.AutoAwesome),
+    CONTROLS("CONTROLS", AppIcons.SportsEsports),
+    DEVELOPER("DEVELOPER", AppIcons.DeveloperMode)
 }
 
 @Composable
@@ -395,7 +392,7 @@ private fun GraphicsTabContent(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
+                    imageVector = AppIcons.AutoAwesome,
                     contentDescription = null,
                     tint = ApexOrange,
                     modifier = Modifier.size(22.dp)

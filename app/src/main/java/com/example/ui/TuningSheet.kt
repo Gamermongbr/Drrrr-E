@@ -29,8 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Refresh
+import com.example.ui.theme.AppIcons
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -170,7 +170,7 @@ fun TuningOverlay(
                         )
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.DirectionsCar,
+                            imageVector = AppIcons.DirectionsCar,
                             contentDescription = "Summon selected car",
                             modifier = Modifier.size(20.dp)
                         )

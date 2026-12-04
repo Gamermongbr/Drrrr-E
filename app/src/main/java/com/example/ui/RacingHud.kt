@@ -31,21 +31,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.automirrored.rounded.DirectionsRun
-import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
-import androidx.compose.material.icons.automirrored.rounded.VolumeOff
-import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.CenterFocusStrong
-import androidx.compose.material.icons.rounded.Construction
-import androidx.compose.material.icons.rounded.DirectionsCar
-import androidx.compose.material.icons.rounded.GpsFixed
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tune
+import com.example.ui.theme.AppIcons
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -214,7 +204,7 @@ fun RacingHudOverlay(
                         BadgeChip(text = "TREVOR", accent = ApexCyan, compact = compact)
                     }
                     HudActionPill(
-                        icon = Icons.Rounded.Construction,
+                        icon = AppIcons.Construction,
                         label = "BUILD",
                         accent = ThrottleEmerald,
                         compact = compact,
@@ -258,7 +248,7 @@ fun RacingHudOverlay(
                         )
                     } else {
                         HudActionPill(
-                            icon = Icons.Rounded.DirectionsCar,
+                            icon = AppIcons.DirectionsCar,
                             label = if (compact) "SUMMON" else "SUMMON CAR",
                             accent = ThrottleEmerald,
                             compact = compact,
@@ -276,7 +266,7 @@ fun RacingHudOverlay(
                         onClick = onResetCar
                     )
                     HudIconPill(
-                        icon = if (state.isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        icon = if (state.isMuted) AppIcons.VolumeOff else AppIcons.VolumeUp,
                         label = null,
                         compact = compact,
                         contentDescription = stringResource(R.string.cd_mute_audio),
@@ -284,7 +274,7 @@ fun RacingHudOverlay(
                         onClick = onToggleMute
                     )
                     HudIconPill(
-                        icon = Icons.Rounded.Tune,
+                        icon = AppIcons.Tune,
                         label = if (compact) null else "GARAGE",
                         compact = compact,
                         contentDescription = stringResource(R.string.cd_open_tuning),
@@ -505,9 +495,9 @@ private fun OnFootTelemetryStrip(
         ) {
             Icon(
                 imageVector = if (telemetry.characterAnimLabel == "RUNNING") {
-                    Icons.AutoMirrored.Rounded.DirectionsRun
+                    AppIcons.DirectionsRun
                 } else {
-                    Icons.AutoMirrored.Rounded.DirectionsWalk
+                    AppIcons.DirectionsWalk
                 },
                 contentDescription = null,
                 tint = CrispWhite,
@@ -913,7 +903,7 @@ private fun CharacterActionCluster(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.DirectionsCar,
+                    imageVector = AppIcons.DirectionsCar,
                     contentDescription = stringResource(R.string.cd_enter_car),
                     tint = if (isNearCar) CrispWhite else enterAccent,
                     modifier = Modifier.size(20.dp)
@@ -951,7 +941,7 @@ private fun CharacterActionCluster(
             }
 
             CircularActionTapButton(
-                icon = Icons.Rounded.ArrowUpward,
+                icon = AppIcons.ArrowUpward,
                 label = "JUMP",
                 accentColor = ApexCyan,
                 hapticsEnabled = hapticsEnabled,
@@ -965,7 +955,7 @@ private fun CharacterActionCluster(
             if (equippedWeapon != WeaponType.UNARMED) {
                 val fireLabel = if (equippedWeapon == WeaponType.GRENADE) "THROW" else "FIRE"
                 CircularHoldIconButton(
-                    icon = Icons.Rounded.GpsFixed,
+                    icon = AppIcons.GpsFixed,
                     label = fireLabel,
                     accentColor = ApexOrange,
                     hapticsEnabled = hapticsEnabled,
@@ -978,7 +968,7 @@ private fun CharacterActionCluster(
             }
 
             CircularHoldIconButton(
-                icon = Icons.AutoMirrored.Rounded.DirectionsRun,
+                icon = AppIcons.DirectionsRun,
                 label = "SPRINT",
                 accentColor = ThrottleEmerald,
                 hapticsEnabled = hapticsEnabled,
@@ -1317,7 +1307,7 @@ private fun TiltSteeringHud(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
-                imageVector = Icons.Rounded.CenterFocusStrong,
+                imageVector = AppIcons.CenterFocusStrong,
                 contentDescription = stringResource(R.string.cd_calibrate_tilt),
                 tint = ApexCyan,
                 modifier = Modifier.size(18.dp)

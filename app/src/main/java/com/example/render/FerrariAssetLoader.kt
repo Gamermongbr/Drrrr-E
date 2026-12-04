@@ -97,9 +97,9 @@ object FerrariAssetLoader {
             val magicBytes = ByteArray(4)
             dis.readFully(magicBytes)
             val magic = String(magicBytes)
-            require(magic == "F50B" || magic == "CAR2") { "Invalid car mesh magic: $magic" }
+            require(magic == "F50B" || magic == "CAR2" || magic == "CAR3") { "Invalid car mesh magic: $magic" }
 
-            if (magic == "CAR2") {
+            if (magic == "CAR2" || magic == "CAR3") {
                 frontHubX = readFloatLE(dis)
                 frontHubY = readFloatLE(dis)
                 frontHubZ = readFloatLE(dis)
@@ -110,6 +110,7 @@ object FerrariAssetLoader {
                 rearRadius = readFloatLE(dis).coerceIn(0.20f, 0.55f)
             }
 
+            val isCar3 = magic == "CAR3"
             val numBatches = readIntLE(dis)
             for (b in 0 until numBatches) {
                 val groupId = dis.readUnsignedByte()
@@ -126,10 +127,46 @@ object FerrariAssetLoader {
                 val numVerts = readIntLE(dis)
                 val numIndices = readIntLE(dis)
 
-                val vBytes = ByteArray(numVerts * 8 * 4)
-                dis.readFully(vBytes)
-                val vBuf = ByteBuffer.allocateDirect(vBytes.size).order(ByteOrder.nativeOrder())
-                vBuf.put(vBytes).position(0)
+                val vBuf = if (isCar3) {
+                    val minX = readFloatLE(dis); val sX = readFloatLE(dis)
+                    val minY = readFloatLE(dis); val sY = readFloatLE(dis)
+                    val minZ = readFloatLE(dis); val sZ = readFloatLE(dis)
+                    val minU = readFloatLE(dis); val sU = readFloatLE(dis)
+                    val minV = readFloatLE(dis); val sV = readFloatLE(dis)
+                    val packed = ByteArray(numVerts * 14)
+                    dis.readFully(packed)
+                    val pBb = ByteBuffer.wrap(packed).order(ByteOrder.LITTLE_ENDIAN)
+                    val outVerts = ByteBuffer.allocateDirect(numVerts * 8 * 4).order(ByteOrder.nativeOrder())
+                    val fOut = outVerts.asFloatBuffer()
+                    for (vi in 0 until numVerts) {
+                        val qx = pBb.short.toInt() and 0xFFFF
+                        val qy = pBb.short.toInt() and 0xFFFF
+                        val qz = pBb.short.toInt() and 0xFFFF
+                        val nx = pBb.get() / 127f
+                        val ny = pBb.get() / 127f
+                        val nz = pBb.get() / 127f
+                        pBb.get() // reserved pad byte
+                        val qu = pBb.short.toInt() and 0xFFFF
+                        val qv = pBb.short.toInt() and 0xFFFF
+                        fOut.put(minX + qx * sX)
+                        fOut.put(minY + qy * sY)
+                        fOut.put(minZ + qz * sZ)
+                        fOut.put(nx)
+                        fOut.put(ny)
+                        fOut.put(nz)
+                        fOut.put(minU + qu * sU)
+                        fOut.put(minV + qv * sV)
+                    }
+                    outVerts.position(0)
+                    outVerts
+                } else {
+                    val vBytes = ByteArray(numVerts * 8 * 4)
+                    dis.readFully(vBytes)
+                    ByteBuffer.allocateDirect(vBytes.size).order(ByteOrder.nativeOrder()).apply {
+                        put(vBytes)
+                        position(0)
+                    }
+                }
 
                 val iBytes = ByteArray(numIndices * 2)
                 dis.readFully(iBytes)
@@ -142,7 +179,7 @@ object FerrariAssetLoader {
                 val iboId = glIds[1]
 
                 GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
-                GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, vBytes.size, vBuf, GLES20.GL_STATIC_DRAW)
+                GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, numVerts * 8 * 4, vBuf, GLES20.GL_STATIC_DRAW)
 
                 GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, iboId)
                 GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, iBytes.size, iBuf, GLES20.GL_STATIC_DRAW)
