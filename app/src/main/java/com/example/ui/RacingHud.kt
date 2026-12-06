@@ -65,10 +65,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.physics.CarPreset
 import com.example.physics.ControlScheme
 import com.example.physics.PlayerMode
 import com.example.physics.TelemetryState
 import com.example.physics.WeaponType
+import com.example.physics.WeatherDisaster
 import com.example.physics.WorldMode
 import com.example.ui.theme.ApexCyan
 import com.example.ui.theme.ApexOrange
@@ -92,6 +94,8 @@ fun RacingHudOverlay(
     onOpenSettings: () -> Unit,
     onOpenWorldBuilder: () -> Unit,
     onToggleWorldMode: () -> Unit,
+    onCycleWeather: () -> Unit,
+    onToggleSiren: () -> Unit,
     onCalibrateTilt: () -> Unit,
     onToggleEnterExitCar: () -> Unit,
     onSummonCar: () -> Unit,
@@ -219,6 +223,27 @@ fun RacingHudOverlay(
                             compact = compact,
                             tag = "toggle_world_mode_pill",
                             onClick = onToggleWorldMode
+                        )
+                    }
+                    val weatherAccent = when (cfg.weather) {
+                        WeatherDisaster.CLEAR -> MutedSlate
+                        WeatherDisaster.RAIN -> ApexCyan
+                        WeatherDisaster.THUNDERSTORM -> SignalAmber
+                    }
+                    HudPillButton(
+                        label = cfg.weather.shortLabel,
+                        accent = weatherAccent,
+                        compact = compact,
+                        tag = "weather_disaster_pill",
+                        onClick = onCycleWeather
+                    )
+                    if (isDriving && state.tuning.carPreset == CarPreset.FERRARI_F50) {
+                        HudPillButton(
+                            label = "SIREN",
+                            accent = if (state.isSirenActive) BrakeCrimson else MutedSlate,
+                            compact = compact,
+                            tag = "patrol_siren_pill",
+                            onClick = onToggleSiren
                         )
                     }
                 }

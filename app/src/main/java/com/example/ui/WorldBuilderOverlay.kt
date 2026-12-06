@@ -28,13 +28,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import com.example.ui.theme.AppIcons
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -46,6 +44,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,20 +55,23 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.physics.BuilderTool
+import com.example.physics.BuildingCategory
 import com.example.physics.BuildingPalette
 import com.example.physics.BuildingPreset
 import com.example.physics.CustomBuilding
-import com.example.physics.CustomGlbPlacement
-import com.example.physics.ImportedGlbSummary
 import com.example.physics.RoadDrawMode
 import com.example.physics.RoadNetworkGenerator
 import com.example.physics.RoadType
 import com.example.physics.SnapKind
+import com.example.physics.SnapResult
+import com.example.physics.TerrainBrushMode
 import com.example.physics.TestBuildingPresets
 import com.example.physics.Vec2
 import com.example.render.BuilderPreviewData
@@ -96,6 +98,15 @@ fun WorldBuilderOverlay(
     onSelectTool: (BuilderTool) -> Unit,
     onSelectRoadDrawMode: (RoadDrawMode) -> Unit,
     onSelectRoadType: (RoadType) -> Unit,
+    onToggleBridgeDrawMode: () -> Unit,
+    onSelectTerrainBrushMode: (TerrainBrushMode) -> Unit,
+    onSetTerrainBrushRadius: (Float) -> Unit,
+    onSetTerrainBrushStrength: (Float) -> Unit,
+    onBeginTerrainStroke: () -> Unit,
+    onSculptTerrainAt: (Float, Float, Float) -> Unit,
+    onApplyTerrainMountain: () -> Unit,
+    onApplyTerrainHills: () -> Unit,
+    onResetTerrainFlat: () -> Unit,
     onToggleSnapRoads: () -> Unit,
     onToggleSnapAngle: () -> Unit,
     onToggleSnapToGrid: () -> Unit,
@@ -103,7 +114,7 @@ fun WorldBuilderOverlay(
     onCycleStepSize: () -> Unit,
     onScreenToGround: (Float, Float, Float, Float) -> Vec2,
     onBuilderPreviewChanged: (BuilderPreviewData) -> Unit,
-    onCommitRoadPoints: (List<Vec2>, RoadType, Boolean) -> Unit,
+    onCommitRoadPoints: (List<Vec2>, RoadType, Boolean, Boolean) -> Unit,
     onUpgradeRoadAt: (Float, Float) -> Unit,
     onBulldozeAt: (Float, Float) -> Unit,
     onTapBuildingMap: (Float, Float) -> Unit,
@@ -114,17 +125,6 @@ fun WorldBuilderOverlay(
     onApplyBuildingPreset: (BuildingPreset) -> Unit,
     onUpdateBuildingCustomizer: ((CustomBuilding) -> CustomBuilding) -> Unit,
     onDeleteSelectedBuilding: () -> Unit,
-    onPickGlbPackageFile: () -> Unit,
-    onImportGlbUrl: (String) -> Unit,
-    onTapGlbMap: (Float, Float) -> Unit,
-    onPlaceActiveGlbAtCenter: () -> Unit,
-    onSelectGlbLibraryModel: (String) -> Unit,
-    onDeleteGlbLibraryModel: (String) -> Unit,
-    onDuplicateSelectedGlb: () -> Unit,
-    onMoveSelectedGlbTo: (Float, Float) -> Unit,
-    onStepSelectedGlbRelative: (Float, Float) -> Unit,
-    onUpdateSelectedGlb: ((CustomGlbPlacement) -> CustomGlbPlacement) -> Unit,
-    onDeleteSelectedGlb: () -> Unit,
     onSetCarSpawnAt: (Float, Float) -> Unit,
     onUpdateCarSpawnYaw: (Float) -> Unit,
     onResetCarSpawn: () -> Unit,
@@ -152,32 +152,77 @@ fun WorldBuilderOverlay(
     var curveStartRefAngle by remember { mutableStateOf<Float?>(null) }
     var curveControl by remember { mutableStateOf<Vec2?>(null) }
 
+    // Draft road liner staging & magnetic section branching
+    var stagedRoadPoints by remember { mutableStateOf<List<Vec2>>(emptyList()) }
+    var magneticAnchor by remember { mutableStateOf<SnapResult?>(null) }
+
     // Live measurement badge text while drawing/snapping
     var liveMeasureBadge by remember { mutableStateOf<String?>(null) }
     val liveFreeformStroke = remember { mutableStateListOf<Vec2>() }
+
+    val latestState by rememberUpdatedState(state)
+    val latestStagedPoints by rememberUpdatedState(stagedRoadPoints)
+    val latestMagneticAnchor by rememberUpdatedState(magneticAnchor)
 
     fun resetActiveRoadDraft() {
         curveStage = 0
         curveStart = null
         curveStartRefAngle = null
         curveControl = null
+        stagedRoadPoints = emptyList()
+        magneticAnchor = null
         liveFreeformStroke.clear()
         liveMeasureBadge = null
         onBuilderPreviewChanged(BuilderPreviewData())
     }
 
-    LaunchedEffect(state.builderTool, state.roadDrawMode, state.roadType) {
+    LaunchedEffect(state.builderTool, state.roadDrawMode) {
         resetActiveRoadDraft()
     }
 
+    LaunchedEffect(
+        stagedRoadPoints,
+        state.roadType,
+        state.isBridgeDrawMode,
+        magneticAnchor,
+        state.builderTool,
+        state.terrainBrushMode,
+        state.terrainBrushRadius,
+        state.telemetry.camFocusX,
+        state.telemetry.camFocusZ
+    ) {
+        if (state.builderTool == BuilderTool.SCULPT_TERRAIN) {
+            onBuilderPreviewChanged(
+                BuilderPreviewData(
+                    terrainBrushCenter = Vec2(state.telemetry.camFocusX, state.telemetry.camFocusZ),
+                    terrainBrushRadius = state.terrainBrushRadius,
+                    terrainBrushMode = state.terrainBrushMode
+                )
+            )
+        } else if (state.builderTool == BuilderTool.DRAW_ROAD &&
+            liveFreeformStroke.isEmpty() &&
+            curveStage == 0
+        ) {
+            if (stagedRoadPoints.isNotEmpty() || magneticAnchor != null) {
+                onBuilderPreviewChanged(
+                    BuilderPreviewData(
+                        strokePoints = stagedRoadPoints,
+                        strokeWidth = state.roadType.widthMeters,
+                        isBridgeDraft = state.isBridgeDrawMode,
+                        magneticAnchor = magneticAnchor?.point
+                    )
+                )
+            } else {
+                onBuilderPreviewChanged(BuilderPreviewData())
+            }
+        }
+    }
+
     val selectedBuilding = state.customWorld.buildings.firstOrNull { it.id == state.selectedBuildingId }
-    val selectedGlb = state.customWorld.customModels.firstOrNull { it.id == state.selectedGlbPlacementId }
     val activeBuildingSpec = selectedBuilding ?: state.buildingTemplate
 
     fun stepRelative(forwardMeters: Float, rightMeters: Float) {
-        if (stepTargetBuilding && selectedGlb != null) {
-            onStepSelectedGlbRelative(forwardMeters, rightMeters)
-        } else if (stepTargetBuilding && selectedBuilding != null) {
+        if (stepTargetBuilding && selectedBuilding != null) {
             onStepSelectedBuildingRelative(forwardMeters, rightMeters)
         } else {
             onStep3dView(forwardMeters, rightMeters)
@@ -193,14 +238,6 @@ fun WorldBuilderOverlay(
                 .pointerInput(
                     state.builderTool,
                     state.roadDrawMode,
-                    state.roadType,
-                    state.snapConfig,
-                    state.selectedBuildingId,
-                    state.selectedGlbPlacementId,
-                    state.activeGlbModelId,
-                    state.customWorld.roads,
-                    state.customWorld.buildings,
-                    state.customWorld.customModels,
                     pan3dMode
                 ) {
                     awaitEachGesture {
@@ -209,32 +246,27 @@ fun WorldBuilderOverlay(
                         val h = size.height.toFloat().coerceAtLeast(1f)
                         down.consume()
 
+                        val curState = latestState
                         val startRaw = onScreenToGround(down.position.x, down.position.y, w, h)
-                        val snapCfg = state.snapConfig
-                        val existingRoads = state.customWorld.roads
-                        val roadWidth = state.roadType.widthMeters
+                        val snapCfg = curState.snapConfig
+                        val existingRoads = curState.customWorld.roads
+                        val roadWidth = curState.roadType.widthMeters
+                        val lockedMag = latestMagneticAnchor
 
                         val downSnap = RoadNetworkGenerator.findSnapTarget(
                             pt = startRaw,
                             existingRoads = existingRoads,
-                            snapToRoads = snapCfg.snapToRoads,
+                            snapToRoads = snapCfg.snapToRoads && !curState.isBridgeDrawMode,
                             snapToGrid = snapCfg.snapToGrid,
                             roadSnapRadius = roadWidth * 1.18f
                         )
 
-                        val currentSelected = state.customWorld.buildings.firstOrNull {
-                            it.id == state.selectedBuildingId
+                        val currentSelected = curState.customWorld.buildings.firstOrNull {
+                            it.id == curState.selectedBuildingId
                         }
-                        val draggingSelectedBuilding = state.builderTool == BuilderTool.PLACE_BUILDING &&
+                        val draggingSelectedBuilding = curState.builderTool == BuilderTool.PLACE_BUILDING &&
                             currentSelected != null &&
                             isPointInBuilding(currentSelected, startRaw.x, startRaw.z)
-
-                        val currentSelectedGlb = state.customWorld.customModels.firstOrNull {
-                            it.id == state.selectedGlbPlacementId
-                        }
-                        val draggingSelectedGlb = state.builderTool == BuilderTool.IMPORT_GLB &&
-                            currentSelectedGlb != null &&
-                            isPointInGlbPlacement(currentSelectedGlb, startRaw.x, startRaw.z)
 
                         var multiTouchActive = false
                         var prevCentroid: Offset? = null
@@ -247,39 +279,51 @@ fun WorldBuilderOverlay(
                         var straightRefAngle: Float? = null
                         var straightEnd: Vec2? = null
 
-                        if (state.builderTool == BuilderTool.DRAW_ROAD) {
-                            when (state.roadDrawMode) {
+                        // Per-gesture active terrain sculpt state
+                        var terrainStrokeStarted = false
+                        var terrainFlattenTargetY = curState.customWorld.terrain.sampleHeight(startRaw.x, startRaw.z)
+                        var lastSculptPt: Vec2? = null
+
+                        if (curState.builderTool == BuilderTool.DRAW_ROAD) {
+                            when (curState.roadDrawMode) {
                                 RoadDrawMode.STRAIGHT -> {
-                                    straightStart = downSnap.point
-                                    straightRefAngle = downSnap.roadAngleRad
-                                    straightEnd = downSnap.point
-                                    onBuilderPreviewChanged(
-                                        BuilderPreviewData(
-                                            strokePoints = listOf(downSnap.point),
-                                            strokeWidth = roadWidth,
-                                            snapPoint = downSnap.point,
-                                            snapKind = downSnap.kind
-                                        )
-                                    )
-                                    liveMeasureBadge = snapBadgeLabel(downSnap.kind)
+                                    val anchorPt = lockedMag?.point ?: downSnap.point
+                                    val anchorAng = lockedMag?.roadAngleRad ?: downSnap.roadAngleRad
+                                    straightStart = anchorPt
+                                    straightRefAngle = anchorAng
+                                    straightEnd = anchorPt
+                                    liveMeasureBadge = if (lockedMag != null) {
+                                        "BRANCHING FROM MAGNET"
+                                    } else {
+                                        snapBadgeLabel(downSnap.kind)
+                                    }
                                 }
                                 RoadDrawMode.CURVE -> {
                                     if (curveStage == 0) {
-                                        curveStart = downSnap.point
-                                        curveStartRefAngle = downSnap.roadAngleRad
-                                        curveControl = downSnap.point
+                                        val anchorPt = lockedMag?.point ?: downSnap.point
+                                        val anchorAng = lockedMag?.roadAngleRad ?: downSnap.roadAngleRad
+                                        curveStart = anchorPt
+                                        curveStartRefAngle = anchorAng
+                                        curveControl = anchorPt
                                         onBuilderPreviewChanged(
                                             BuilderPreviewData(
+                                                strokePoints = latestStagedPoints,
                                                 strokeWidth = roadWidth,
-                                                snapPoint = downSnap.point,
-                                                snapKind = downSnap.kind,
-                                                curveStart = downSnap.point,
-                                                curveControl = downSnap.point
+                                                isBridgeDraft = curState.isBridgeDrawMode,
+                                                snapPoint = anchorPt,
+                                                snapKind = lockedMag?.kind ?: downSnap.kind,
+                                                magneticAnchor = lockedMag?.point,
+                                                curveStart = anchorPt,
+                                                curveControl = anchorPt
                                             )
                                         )
-                                        liveMeasureBadge = "CURVE START • ${snapBadgeLabel(downSnap.kind) ?: "DRAG/TAP BEND"}"
+                                        liveMeasureBadge = if (lockedMag != null) {
+                                            "MAGNET CURVE START • DRAG/TAP BEND"
+                                        } else {
+                                            "CURVE START • ${snapBadgeLabel(downSnap.kind) ?: "DRAG/TAP BEND"}"
+                                        }
                                     } else if (curveStage == 1) {
-                                        val s = curveStart ?: downSnap.point
+                                        val s = curveStart ?: (lockedMag?.point ?: downSnap.point)
                                         val ctrl = if (snapCfg.snapAngle) {
                                             RoadNetworkGenerator.applyAngleSnap(s, downSnap.point, curveStartRefAngle)
                                         } else downSnap.point
@@ -287,8 +331,10 @@ fun WorldBuilderOverlay(
                                         onBuilderPreviewChanged(
                                             BuilderPreviewData(
                                                 strokeWidth = roadWidth,
+                                                isBridgeDraft = curState.isBridgeDrawMode,
                                                 snapPoint = ctrl,
                                                 snapKind = downSnap.kind,
+                                                magneticAnchor = lockedMag?.point,
                                                 curveStart = s,
                                                 curveControl = ctrl
                                             )
@@ -304,15 +350,17 @@ fun WorldBuilderOverlay(
                                             end = endPt,
                                             existingRoads = existingRoads,
                                             roadWidth = roadWidth,
-                                            snapToRoads = snapCfg.snapToRoads,
+                                            snapToRoads = snapCfg.snapToRoads && !curState.isBridgeDrawMode,
                                             snapToGrid = snapCfg.snapToGrid
                                         )
                                         onBuilderPreviewChanged(
                                             BuilderPreviewData(
                                                 strokePoints = previewPts,
                                                 strokeWidth = roadWidth,
+                                                isBridgeDraft = curState.isBridgeDrawMode,
                                                 snapPoint = downSnap.point,
                                                 snapKind = downSnap.kind,
+                                                magneticAnchor = lockedMag?.point,
                                                 curveStart = s,
                                                 curveControl = ctrl
                                             )
@@ -321,25 +369,26 @@ fun WorldBuilderOverlay(
                                     }
                                 }
                                 RoadDrawMode.FREEFORM -> {
+                                    val anchorPt = lockedMag?.point ?: downSnap.point
                                     liveFreeformStroke.clear()
-                                    liveFreeformStroke.add(downSnap.point)
-                                    onBuilderPreviewChanged(
-                                        BuilderPreviewData(
-                                            strokePoints = liveFreeformStroke.toList(),
-                                            strokeWidth = roadWidth,
-                                            snapPoint = downSnap.point,
-                                            snapKind = downSnap.kind
-                                        )
-                                    )
+                                    liveFreeformStroke.add(anchorPt)
                                 }
                             }
-                        } else if (state.builderTool == BuilderTool.UPGRADE_ROAD) {
+                        } else if (curState.builderTool == BuilderTool.SCULPT_TERRAIN) {
+                            onBuilderPreviewChanged(
+                                BuilderPreviewData(
+                                    terrainBrushCenter = startRaw,
+                                    terrainBrushRadius = curState.terrainBrushRadius,
+                                    terrainBrushMode = curState.terrainBrushMode
+                                )
+                            )
+                            liveMeasureBadge = "${curState.terrainBrushMode.label.uppercase()} • ALT ${terrainFlattenTargetY.roundToInt()}m"
+                        } else if (curState.builderTool == BuilderTool.UPGRADE_ROAD) {
                             val hi = RoadNetworkGenerator.hitTestRoad(startRaw, existingRoads)
                             onBuilderPreviewChanged(BuilderPreviewData(highlightedRoad = hi, highlightIsDelete = false))
-                        } else if (state.builderTool == BuilderTool.BULLDOZE) {
-                            val mHi = RoadNetworkGenerator.hitTestGlbPlacement(startRaw, state.customWorld.customModels)
-                            val bHi = if (mHi == null) RoadNetworkGenerator.hitTestBuilding(startRaw, state.customWorld.buildings) else null
-                            val rHi = if (mHi == null && bHi == null) RoadNetworkGenerator.hitTestRoad(startRaw, existingRoads) else null
+                        } else if (curState.builderTool == BuilderTool.BULLDOZE) {
+                            val bHi = RoadNetworkGenerator.hitTestBuilding(startRaw, curState.customWorld.buildings)
+                            val rHi = if (bHi == null) RoadNetworkGenerator.hitTestRoad(startRaw, existingRoads) else null
                             onBuilderPreviewChanged(BuilderPreviewData(highlightedRoad = rHi, highlightIsDelete = true))
                         }
 
@@ -354,8 +403,14 @@ fun WorldBuilderOverlay(
                                 if (!multiTouchActive) {
                                     multiTouchActive = true
                                     liveFreeformStroke.clear()
-                                    if (state.builderTool != BuilderTool.DRAW_ROAD || state.roadDrawMode != RoadDrawMode.CURVE || curveStage == 0) {
-                                        onBuilderPreviewChanged(BuilderPreviewData())
+                                    if (curState.builderTool != BuilderTool.DRAW_ROAD || (curState.roadDrawMode == RoadDrawMode.CURVE && curveStage == 0)) {
+                                        onBuilderPreviewChanged(
+                                            BuilderPreviewData(
+                                                strokePoints = latestStagedPoints,
+                                                strokeWidth = latestState.roadType.widthMeters,
+                                                magneticAnchor = latestMagneticAnchor?.point
+                                            )
+                                        )
                                         liveMeasureBadge = null
                                     }
                                     val c = Offset(
@@ -403,32 +458,37 @@ fun WorldBuilderOverlay(
                             val dy = ch.position.y - prevSinglePos.y
                             movedPx += hypot2(dx, dy)
                             val wp = onScreenToGround(ch.position.x, ch.position.y, w, h)
+                            val moveRoadW = latestState.roadType.widthMeters
 
-                            when (state.builderTool) {
+                            when (curState.builderTool) {
                                 BuilderTool.DRAW_ROAD -> {
-                                    when (state.roadDrawMode) {
+                                    when (curState.roadDrawMode) {
                                         RoadDrawMode.STRAIGHT -> {
-                                            val s = straightStart ?: startRaw
-                                            val angled = if (snapCfg.snapAngle) {
-                                                RoadNetworkGenerator.applyAngleSnap(s, wp, straightRefAngle)
-                                            } else wp
-                                            val endSnap = RoadNetworkGenerator.findSnapTarget(
-                                                pt = angled,
-                                                existingRoads = existingRoads,
-                                                snapToRoads = snapCfg.snapToRoads,
-                                                snapToGrid = snapCfg.snapToGrid,
-                                                roadSnapRadius = roadWidth * 1.18f
-                                            )
-                                            straightEnd = endSnap.point
-                                            onBuilderPreviewChanged(
-                                                BuilderPreviewData(
-                                                    strokePoints = listOf(s, endSnap.point),
-                                                    strokeWidth = roadWidth,
-                                                    snapPoint = endSnap.point,
-                                                    snapKind = endSnap.kind
+                                            if (movedPx >= 10f) {
+                                                val s = straightStart ?: startRaw
+                                                val angled = if (snapCfg.snapAngle) {
+                                                    RoadNetworkGenerator.applyAngleSnap(s, wp, straightRefAngle)
+                                                } else wp
+                                                val endSnap = RoadNetworkGenerator.findSnapTarget(
+                                                    pt = angled,
+                                                    existingRoads = existingRoads,
+                                                    snapToRoads = snapCfg.snapToRoads && !curState.isBridgeDrawMode,
+                                                    snapToGrid = snapCfg.snapToGrid,
+                                                    roadSnapRadius = moveRoadW * 1.18f
                                                 )
-                                            )
-                                            liveMeasureBadge = formatMeasureBadge(s, endSnap.point, endSnap.kind)
+                                                straightEnd = endSnap.point
+                                                onBuilderPreviewChanged(
+                                                    BuilderPreviewData(
+                                                        strokePoints = listOf(s, endSnap.point),
+                                                        strokeWidth = moveRoadW,
+                                                        isBridgeDraft = curState.isBridgeDrawMode,
+                                                        snapPoint = endSnap.point,
+                                                        snapKind = endSnap.kind,
+                                                        magneticAnchor = lockedMag?.point
+                                                    )
+                                                )
+                                                liveMeasureBadge = formatMeasureBadge(s, endSnap.point, endSnap.kind)
+                                            }
                                         }
                                         RoadDrawMode.CURVE -> {
                                             if (curveStage == 0) {
@@ -445,9 +505,11 @@ fun WorldBuilderOverlay(
                                                 curveControl = snapC.point
                                                 onBuilderPreviewChanged(
                                                     BuilderPreviewData(
-                                                        strokeWidth = roadWidth,
+                                                        strokeWidth = moveRoadW,
+                                                        isBridgeDraft = curState.isBridgeDrawMode,
                                                         snapPoint = snapC.point,
                                                         snapKind = snapC.kind,
+                                                        magneticAnchor = lockedMag?.point,
                                                         curveStart = s,
                                                         curveControl = snapC.point
                                                     )
@@ -467,9 +529,11 @@ fun WorldBuilderOverlay(
                                                 curveControl = snapC.point
                                                 onBuilderPreviewChanged(
                                                     BuilderPreviewData(
-                                                        strokeWidth = roadWidth,
+                                                        strokeWidth = moveRoadW,
+                                                        isBridgeDraft = curState.isBridgeDrawMode,
                                                         snapPoint = snapC.point,
                                                         snapKind = snapC.kind,
+                                                        magneticAnchor = lockedMag?.point,
                                                         curveStart = s,
                                                         curveControl = snapC.point
                                                     )
@@ -481,25 +545,27 @@ fun WorldBuilderOverlay(
                                                 val endSnap = RoadNetworkGenerator.findSnapTarget(
                                                     pt = wp,
                                                     existingRoads = existingRoads,
-                                                    snapToRoads = snapCfg.snapToRoads,
+                                                    snapToRoads = snapCfg.snapToRoads && !curState.isBridgeDrawMode,
                                                     snapToGrid = snapCfg.snapToGrid,
-                                                    roadSnapRadius = roadWidth * 1.18f
+                                                    roadSnapRadius = moveRoadW * 1.18f
                                                 )
                                                 val previewPts = RoadNetworkGenerator.generateBezierCurveRoad(
                                                     start = s,
                                                     control = ctrl,
                                                     end = endSnap.point,
                                                     existingRoads = existingRoads,
-                                                    roadWidth = roadWidth,
-                                                    snapToRoads = snapCfg.snapToRoads,
+                                                    roadWidth = moveRoadW,
+                                                    snapToRoads = snapCfg.snapToRoads && !curState.isBridgeDrawMode,
                                                     snapToGrid = snapCfg.snapToGrid
                                                 )
                                                 onBuilderPreviewChanged(
                                                     BuilderPreviewData(
                                                         strokePoints = previewPts,
-                                                        strokeWidth = roadWidth,
+                                                        strokeWidth = moveRoadW,
+                                                        isBridgeDraft = curState.isBridgeDrawMode,
                                                         snapPoint = endSnap.point,
                                                         snapKind = endSnap.kind,
+                                                        magneticAnchor = lockedMag?.point,
                                                         curveStart = s,
                                                         curveControl = ctrl
                                                     )
@@ -508,27 +574,56 @@ fun WorldBuilderOverlay(
                                             }
                                         }
                                         RoadDrawMode.FREEFORM -> {
-                                            val last = liveFreeformStroke.lastOrNull()
-                                            if (last == null || hypot2(wp.x - last.x, wp.z - last.z) >= 1.2f) {
-                                                val endSnap = RoadNetworkGenerator.findSnapTarget(
-                                                    pt = wp,
-                                                    existingRoads = existingRoads,
-                                                    snapToRoads = snapCfg.snapToRoads,
-                                                    snapToGrid = snapCfg.snapToGrid,
-                                                    roadSnapRadius = roadWidth * 1.15f
-                                                )
-                                                liveFreeformStroke.add(wp)
-                                                onBuilderPreviewChanged(
-                                                    BuilderPreviewData(
-                                                        strokePoints = liveFreeformStroke.toList(),
-                                                        strokeWidth = roadWidth,
-                                                        snapPoint = endSnap.point,
-                                                        snapKind = endSnap.kind
+                                            if (movedPx >= 10f) {
+                                                val last = liveFreeformStroke.lastOrNull()
+                                                if (last == null || hypot2(wp.x - last.x, wp.z - last.z) >= 1.2f) {
+                                                    val endSnap = RoadNetworkGenerator.findSnapTarget(
+                                                        pt = wp,
+                                                        existingRoads = existingRoads,
+                                                        snapToRoads = snapCfg.snapToRoads && !curState.isBridgeDrawMode,
+                                                        snapToGrid = snapCfg.snapToGrid,
+                                                        roadSnapRadius = moveRoadW * 1.15f
                                                     )
-                                                )
-                                                liveMeasureBadge = formatPolylineBadge(liveFreeformStroke, endSnap.kind)
+                                                    liveFreeformStroke.add(wp)
+                                                    onBuilderPreviewChanged(
+                                                        BuilderPreviewData(
+                                                            strokePoints = liveFreeformStroke.toList(),
+                                                            strokeWidth = moveRoadW,
+                                                            isBridgeDraft = curState.isBridgeDrawMode,
+                                                            snapPoint = endSnap.point,
+                                                            snapKind = endSnap.kind,
+                                                            magneticAnchor = lockedMag?.point
+                                                        )
+                                                    )
+                                                    liveMeasureBadge = formatPolylineBadge(liveFreeformStroke, endSnap.kind)
+                                                }
                                             }
                                         }
+                                    }
+                                }
+                                BuilderTool.SCULPT_TERRAIN -> {
+                                    if (movedPx >= 4f) {
+                                        if (!terrainStrokeStarted) {
+                                            onBeginTerrainStroke()
+                                            terrainStrokeStarted = true
+                                            onSculptTerrainAt(startRaw.x, startRaw.z, terrainFlattenTargetY)
+                                            lastSculptPt = startRaw
+                                        }
+                                        val prevPt = lastSculptPt
+                                        if (prevPt == null || hypot2(wp.x - prevPt.x, wp.z - prevPt.z) >= 4.5f) {
+                                            onSculptTerrainAt(wp.x, wp.z, terrainFlattenTargetY)
+                                            lastSculptPt = wp
+                                        }
+                                        val sNow = latestState
+                                        onBuilderPreviewChanged(
+                                            BuilderPreviewData(
+                                                terrainBrushCenter = wp,
+                                                terrainBrushRadius = sNow.terrainBrushRadius,
+                                                terrainBrushMode = sNow.terrainBrushMode
+                                            )
+                                        )
+                                        val altNow = sNow.customWorld.terrain.sampleHeight(wp.x, wp.z)
+                                        liveMeasureBadge = "${sNow.terrainBrushMode.label.uppercase()} • ALT ${altNow.roundToInt()}m"
                                     }
                                 }
                                 BuilderTool.PLACE_BUILDING -> {
@@ -536,22 +631,16 @@ fun WorldBuilderOverlay(
                                         onMoveSelectedBuildingTo(wp.x, wp.z)
                                     }
                                 }
-                                BuilderTool.IMPORT_GLB -> {
-                                    if (draggingSelectedGlb && movedPx > 8f) {
-                                        onMoveSelectedGlbTo(wp.x, wp.z)
-                                    }
-                                }
                                 BuilderTool.SET_SPAWN -> {
-                                    // Single tap places car spawn; drag pans or previews if needed
+                                    // Single tap sets car spawn point
                                 }
                                 BuilderTool.UPGRADE_ROAD -> {
                                     val hi = RoadNetworkGenerator.hitTestRoad(wp, existingRoads)
                                     onBuilderPreviewChanged(BuilderPreviewData(highlightedRoad = hi, highlightIsDelete = false))
                                 }
                                 BuilderTool.BULLDOZE -> {
-                                    val mHi = RoadNetworkGenerator.hitTestGlbPlacement(wp, state.customWorld.customModels)
-                                    val bHi = if (mHi == null) RoadNetworkGenerator.hitTestBuilding(wp, state.customWorld.buildings) else null
-                                    val rHi = if (mHi == null && bHi == null) RoadNetworkGenerator.hitTestRoad(wp, existingRoads) else null
+                                    val bHi = RoadNetworkGenerator.hitTestBuilding(wp, latestState.customWorld.buildings)
+                                    val rHi = if (bHi == null) RoadNetworkGenerator.hitTestRoad(wp, existingRoads) else null
                                     onBuilderPreviewChanged(BuilderPreviewData(highlightedRoad = rHi, highlightIsDelete = true))
                                 }
                                 BuilderTool.PAN_MAP -> {
@@ -569,43 +658,100 @@ fun WorldBuilderOverlay(
                             ch.consume()
                         }
 
+                        val activeRoadW = latestState.roadType.widthMeters
                         if (!multiTouchActive) {
                             val endRaw = onScreenToGround(prevSinglePos.x, prevSinglePos.y, w, h)
-                            when (state.builderTool) {
+                            when (curState.builderTool) {
                                 BuilderTool.DRAW_ROAD -> {
-                                    when (state.roadDrawMode) {
+                                    when (curState.roadDrawMode) {
                                         RoadDrawMode.STRAIGHT -> {
-                                            val s = straightStart
-                                            val e = straightEnd
-                                            onBuilderPreviewChanged(BuilderPreviewData())
-                                            liveMeasureBadge = null
-                                            if (s != null && e != null && hypot2(e.x - s.x, e.z - s.z) >= 3.0f) {
-                                                onCommitRoadPoints(listOf(s, e), state.roadType, true)
+                                            if (movedPx < 24f) {
+                                                val hitMagnet = RoadNetworkGenerator.findMagneticSectionAnchor(endRaw, existingRoads)
+                                                if (hitMagnet != null) {
+                                                    magneticAnchor = hitMagnet
+                                                    liveMeasureBadge = "MAGNET LOCKED • DRAG TO BRANCH"
+                                                    onBuilderPreviewChanged(
+                                                        BuilderPreviewData(
+                                                            strokePoints = latestStagedPoints,
+                                                            strokeWidth = activeRoadW,
+                                                            snapPoint = hitMagnet.point,
+                                                            snapKind = hitMagnet.kind,
+                                                            magneticAnchor = hitMagnet.point
+                                                        )
+                                                    )
+                                                } else if (latestStagedPoints.isEmpty()) {
+                                                    magneticAnchor = null
+                                                    liveMeasureBadge = null
+                                                    onBuilderPreviewChanged(BuilderPreviewData())
+                                                }
+                                            } else {
+                                                val s = straightStart
+                                                val e = straightEnd
+                                                if (s != null && e != null && hypot2(e.x - s.x, e.z - s.z) >= 3.0f) {
+                                                    val draft = listOf(s, e)
+                                                    stagedRoadPoints = draft
+                                                    liveMeasureBadge = "${formatMeasureBadge(s, e, SnapKind.NONE)} • TAP GENERATE"
+                                                    onBuilderPreviewChanged(
+                                                        BuilderPreviewData(
+                                                            strokePoints = draft,
+                                                            strokeWidth = activeRoadW,
+                                                            isBridgeDraft = latestState.isBridgeDrawMode,
+                                                            snapPoint = e,
+                                                            magneticAnchor = lockedMag?.point
+                                                        )
+                                                    )
+                                                } else {
+                                                    liveMeasureBadge = if (lockedMag != null) "BRANCH TOO SHORT • DRAG AGAIN" else null
+                                                }
                                             }
                                         }
                                         RoadDrawMode.CURVE -> {
                                             if (curveStage == 0) {
-                                                val s = curveStart ?: downSnap.point
-                                                val ctrl = curveControl ?: s
-                                                if (hypot2(ctrl.x - s.x, ctrl.z - s.z) >= 3.5f && movedPx >= 24f) {
-                                                    curveStage = 2
-                                                    liveMeasureBadge = "NOW DRAG / TAP CURVE END"
+                                                if (movedPx < 24f) {
+                                                    val hitMagnet = RoadNetworkGenerator.findMagneticSectionAnchor(endRaw, existingRoads)
+                                                    if (hitMagnet != null && lockedMag == null) {
+                                                        magneticAnchor = hitMagnet
+                                                        curveStart = hitMagnet.point
+                                                        curveStartRefAngle = hitMagnet.roadAngleRad
+                                                        curveControl = hitMagnet.point
+                                                        liveMeasureBadge = "MAGNET LOCKED • DRAG/TAP BEND"
+                                                        onBuilderPreviewChanged(
+                                                            BuilderPreviewData(
+                                                                strokePoints = latestStagedPoints,
+                                                                strokeWidth = activeRoadW,
+                                                                isBridgeDraft = latestState.isBridgeDrawMode,
+                                                                snapPoint = hitMagnet.point,
+                                                                snapKind = hitMagnet.kind,
+                                                                magneticAnchor = hitMagnet.point
+                                                            )
+                                                        )
+                                                    } else {
+                                                        curveStage = 1
+                                                        liveMeasureBadge = "STEP 2/3: DRAG OR TAP CURVE BEND"
+                                                    }
                                                 } else {
-                                                    curveStage = 1
-                                                    liveMeasureBadge = "NOW DRAG / TAP CURVE BEND"
+                                                    val s = curveStart ?: downSnap.point
+                                                    val ctrl = curveControl ?: s
+                                                    if (hypot2(ctrl.x - s.x, ctrl.z - s.z) >= 3.5f) {
+                                                        curveStage = 2
+                                                        liveMeasureBadge = "STEP 3/3: DRAG OR TAP CURVE END"
+                                                    } else {
+                                                        curveStage = 1
+                                                        liveMeasureBadge = "STEP 2/3: DRAG OR TAP CURVE BEND"
+                                                    }
                                                 }
                                             } else if (curveStage == 1) {
                                                 curveStage = 2
-                                                liveMeasureBadge = "NOW DRAG / TAP CURVE END"
+                                                liveMeasureBadge = "STEP 3/3: DRAG OR TAP CURVE END"
                                             } else {
                                                 val s = curveStart
                                                 val ctrl = curveControl ?: s
                                                 val finalEndSnap = RoadNetworkGenerator.findSnapTarget(
                                                     pt = endRaw,
                                                     existingRoads = existingRoads,
-                                                    snapToRoads = snapCfg.snapToRoads,
+                                                    snapToRoads = snapCfg.snapToRoads && !latestState.isBridgeDrawMode,
                                                     snapToGrid = snapCfg.snapToGrid,
-                                                    roadSnapRadius = roadWidth * 1.18f
+                                                    roadSnapRadius = activeRoadW * 1.18f
                                                 )
                                                 if (s != null && ctrl != null && hypot2(finalEndSnap.point.x - s.x, finalEndSnap.point.z - s.z) >= 3.5f) {
                                                     val pts = RoadNetworkGenerator.generateBezierCurveRoad(
@@ -613,36 +759,104 @@ fun WorldBuilderOverlay(
                                                         control = ctrl,
                                                         end = finalEndSnap.point,
                                                         existingRoads = existingRoads,
-                                                        roadWidth = roadWidth,
-                                                        snapToRoads = snapCfg.snapToRoads,
+                                                        roadWidth = activeRoadW,
+                                                        snapToRoads = snapCfg.snapToRoads && !latestState.isBridgeDrawMode,
                                                         snapToGrid = snapCfg.snapToGrid
                                                     )
                                                     if (pts.size >= 2) {
-                                                        onCommitRoadPoints(pts, state.roadType, true)
+                                                        stagedRoadPoints = pts
+                                                        curveStage = 0
+                                                        curveStart = null
+                                                        curveStartRefAngle = null
+                                                        curveControl = null
+                                                        liveMeasureBadge = "${formatPolylineBadge(pts, finalEndSnap.kind)} • TAP GENERATE"
+                                                        onBuilderPreviewChanged(
+                                                            BuilderPreviewData(
+                                                                strokePoints = pts,
+                                                                strokeWidth = activeRoadW,
+                                                                isBridgeDraft = latestState.isBridgeDrawMode,
+                                                                snapPoint = finalEndSnap.point,
+                                                                snapKind = finalEndSnap.kind,
+                                                                magneticAnchor = lockedMag?.point
+                                                            )
+                                                        )
+                                                    } else {
+                                                        resetActiveRoadDraft()
                                                     }
+                                                } else {
+                                                    resetActiveRoadDraft()
                                                 }
-                                                resetActiveRoadDraft()
                                             }
                                         }
                                         RoadDrawMode.FREEFORM -> {
-                                            val committed = liveFreeformStroke.toList()
+                                            val rawStroke = liveFreeformStroke.toList()
                                             liveFreeformStroke.clear()
-                                            liveMeasureBadge = null
-                                            onBuilderPreviewChanged(BuilderPreviewData())
-                                            if (committed.size >= 2) {
-                                                onCommitRoadPoints(committed, state.roadType, false)
+                                            if (movedPx < 24f) {
+                                                val hitMagnet = RoadNetworkGenerator.findMagneticSectionAnchor(endRaw, existingRoads)
+                                                if (hitMagnet != null) {
+                                                    magneticAnchor = hitMagnet
+                                                    liveMeasureBadge = "MAGNET LOCKED • DRAW TO BRANCH"
+                                                    onBuilderPreviewChanged(
+                                                        BuilderPreviewData(
+                                                            strokePoints = latestStagedPoints,
+                                                            strokeWidth = activeRoadW,
+                                                            isBridgeDraft = latestState.isBridgeDrawMode,
+                                                            snapPoint = hitMagnet.point,
+                                                            snapKind = hitMagnet.kind,
+                                                            magneticAnchor = hitMagnet.point
+                                                        )
+                                                    )
+                                                } else if (latestStagedPoints.isEmpty()) {
+                                                    magneticAnchor = null
+                                                    liveMeasureBadge = null
+                                                    onBuilderPreviewChanged(BuilderPreviewData())
+                                                }
+                                            } else if (rawStroke.size >= 2) {
+                                                val smoothed = RoadNetworkGenerator.smoothAndSimplifyStroke(
+                                                    rawPoints = rawStroke,
+                                                    existingRoads = if (latestState.isBridgeDrawMode) emptyList() else existingRoads,
+                                                    roadWidth = activeRoadW
+                                                )
+                                                val draft = if (smoothed.size >= 2 && lockedMag != null) {
+                                                    listOf(lockedMag.point) + smoothed.drop(1)
+                                                } else smoothed
+                                                if (draft.size >= 2) {
+                                                    stagedRoadPoints = draft
+                                                    liveMeasureBadge = "${formatPolylineBadge(draft, SnapKind.NONE)} • TAP GENERATE"
+                                                    onBuilderPreviewChanged(
+                                                        BuilderPreviewData(
+                                                            strokePoints = draft,
+                                                            strokeWidth = activeRoadW,
+                                                            isBridgeDraft = latestState.isBridgeDrawMode,
+                                                            snapPoint = draft.last(),
+                                                            magneticAnchor = lockedMag?.point
+                                                        )
+                                                    )
+                                                } else {
+                                                    liveMeasureBadge = null
+                                                }
                                             }
                                         }
                                     }
+                                }
+                                BuilderTool.SCULPT_TERRAIN -> {
+                                    if (!terrainStrokeStarted && movedPx < 24f) {
+                                        onBeginTerrainStroke()
+                                        onSculptTerrainAt(endRaw.x, endRaw.z, terrainFlattenTargetY)
+                                    }
+                                    liveMeasureBadge = null
+                                    val sNow = latestState
+                                    onBuilderPreviewChanged(
+                                        BuilderPreviewData(
+                                            terrainBrushCenter = Vec2(sNow.telemetry.camFocusX, sNow.telemetry.camFocusZ),
+                                            terrainBrushRadius = sNow.terrainBrushRadius,
+                                            terrainBrushMode = sNow.terrainBrushMode
+                                        )
+                                    )
                                 }
                                 BuilderTool.PLACE_BUILDING -> {
                                     if (!draggingSelectedBuilding && movedPx < 28f) {
                                         onTapBuildingMap(endRaw.x, endRaw.z)
-                                    }
-                                }
-                                BuilderTool.IMPORT_GLB -> {
-                                    if (!draggingSelectedGlb && movedPx < 28f) {
-                                        onTapGlbMap(endRaw.x, endRaw.z)
                                     }
                                 }
                                 BuilderTool.SET_SPAWN -> {
@@ -676,8 +890,24 @@ fun WorldBuilderOverlay(
                             }
                         } else {
                             liveFreeformStroke.clear()
-                            if (state.builderTool != BuilderTool.DRAW_ROAD || state.roadDrawMode != RoadDrawMode.CURVE || curveStage == 0) {
-                                onBuilderPreviewChanged(BuilderPreviewData())
+                            if (curState.builderTool == BuilderTool.SCULPT_TERRAIN) {
+                                val sNow = latestState
+                                onBuilderPreviewChanged(
+                                    BuilderPreviewData(
+                                        terrainBrushCenter = Vec2(sNow.telemetry.camFocusX, sNow.telemetry.camFocusZ),
+                                        terrainBrushRadius = sNow.terrainBrushRadius,
+                                        terrainBrushMode = sNow.terrainBrushMode
+                                    )
+                                )
+                            } else if (curState.builderTool != BuilderTool.DRAW_ROAD || (curState.roadDrawMode == RoadDrawMode.CURVE && curveStage == 0)) {
+                                onBuilderPreviewChanged(
+                                    BuilderPreviewData(
+                                        strokePoints = latestStagedPoints,
+                                        strokeWidth = activeRoadW,
+                                        isBridgeDraft = latestState.isBridgeDrawMode,
+                                        magneticAnchor = latestMagneticAnchor?.point
+                                    )
+                                )
                             }
                         }
                     }
@@ -691,7 +921,7 @@ fun WorldBuilderOverlay(
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
-            // TOP-CENTER: TELEMETRY + CONTEXTUAL ROAD MODE / TYPE PICKER
+            // TOP-CENTER: TELEMETRY + CONTEXTUAL ROAD MODE / TYPE PICKER + DRAFT GENERATE BAR
             Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -700,20 +930,27 @@ fun WorldBuilderOverlay(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 val hint = liveMeasureBadge ?: when (state.builderTool) {
-                    BuilderTool.DRAW_ROAD -> when (state.roadDrawMode) {
-                        RoadDrawMode.STRAIGHT -> "DRAG IN 3D TO BUILD STRAIGHT ROAD"
-                        RoadDrawMode.CURVE -> when (curveStage) {
+                    BuilderTool.DRAW_ROAD -> when {
+                        stagedRoadPoints.size >= 2 -> if (state.isBridgeDrawMode) {
+                            "OVERBRIDGE STAGED • TAP GENERATE"
+                        } else {
+                            "LINE STAGED • CHANGE TYPE OR TAP GENERATE"
+                        }
+                        magneticAnchor != null -> "MAGNET LOCKED • DRAG OUT FROM RING TO BRANCH"
+                        state.isBridgeDrawMode -> "OVERBRIDGE MODE • DRAG OVER ROADS OR VALLEYS"
+                        state.roadDrawMode == RoadDrawMode.STRAIGHT -> "DRAG LINE TO STAGE • TAP ROAD FOR MAGNET"
+                        state.roadDrawMode == RoadDrawMode.CURVE -> when (curveStage) {
                             1 -> "STEP 2/3: TAP OR DRAG CURVE BEND"
                             2 -> "STEP 3/3: TAP OR DRAG CURVE END"
-                            else -> "STEP 1/3: TAP START (OR DRAG START→BEND)"
+                            else -> "TAP ROAD FOR MAGNET OR DRAG START→BEND"
                         }
-                        RoadDrawMode.FREEFORM -> "DRAW SMOOTH ROAD DIRECTLY IN 3D"
+                        else -> "DRAW LINE TO STAGE • TAP ROAD FOR MAGNET"
                     }
-                    BuilderTool.PLACE_BUILDING -> if (state.snapConfig.snapBuildingToRoad) "TAP GROUND • AUTO-ALIGNS TO NEAREST ROAD" else "TAP GROUND TO PLACE / DRAG BUILDING"
-                    BuilderTool.IMPORT_GLB -> if (state.importedGlbModels.isEmpty()) "TAP FILE .GLB/.ZIP TO LOAD YOUR 3D MAP" else "TAP MAP TO SELECT OR PLACE 3D GLB"
+                    BuilderTool.SCULPT_TERRAIN -> "TAP OR DRAG IN 3D TO ${state.terrainBrushMode.label.uppercase()} TERRAIN"
+                    BuilderTool.PLACE_BUILDING -> if (state.snapConfig.snapBuildingToRoad) "TAP GROUND • AUTO-ALIGNS TO ROAD" else "TAP GROUND TO PLACE / DRAG BUILDING"
                     BuilderTool.SET_SPAWN -> "TAP ANYWHERE IN 3D TO SET CAR SPAWN POINT"
-                    BuilderTool.UPGRADE_ROAD -> "TAP ANY ROAD IN 3D TO UPGRADE TO ${state.roadType.shortLabel}"
-                    BuilderTool.BULLDOZE -> "TAP ANY ROAD, BUILDING, OR GLB TO DEMOLISH"
+                    BuilderTool.UPGRADE_ROAD -> "TAP ANY ROAD IN 3D TO SWITCH TO ${state.roadType.shortLabel}"
+                    BuilderTool.BULLDOZE -> "TAP ANY ROAD OR BUILDING TO DEMOLISH"
                     BuilderTool.PAN_MAP -> if (pan3dMode) "DRAG TO PAN 3D • DOUBLE-TAP CENTER" else "DRAG TO ORBIT 3D • 2-FINGER PAN/ZOOM"
                 }
 
@@ -723,16 +960,17 @@ fun WorldBuilderOverlay(
                         .background(TelemetrySurfaceGlass)
                         .border(
                             1.dp,
-                            if (liveMeasureBadge != null) SignalAmber.copy(alpha = 0.85f) else ApexCyan.copy(alpha = 0.5f),
+                            if (stagedRoadPoints.size >= 2) ThrottleEmerald.copy(alpha = 0.9f)
+                            else if (liveMeasureBadge != null) SignalAmber.copy(alpha = 0.85f)
+                            else ApexCyan.copy(alpha = 0.5f),
                             RoundedCornerShape(10.dp)
                         )
                         .padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val mBadge = if (state.customWorld.customModels.isNotEmpty()) " • ${state.customWorld.customModels.size}M" else ""
                     Text(
-                        text = "${state.currentMapName.uppercase()} • ${state.customWorld.roads.size}R • ${state.customWorld.intersections.size}J • ${state.customWorld.buildings.size}B$mBadge",
+                        text = "${state.currentMapName.uppercase()} • ${state.customWorld.roads.size}R • ${state.customWorld.intersections.size}J • ${state.customWorld.buildings.size}B",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = CrispWhite,
@@ -743,7 +981,7 @@ fun WorldBuilderOverlay(
                         text = hint,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (liveMeasureBadge != null) SignalAmber else ApexCyan,
+                        color = if (stagedRoadPoints.size >= 2) ThrottleEmerald else if (liveMeasureBadge != null) SignalAmber else ApexCyan,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -798,6 +1036,22 @@ fun WorldBuilderOverlay(
                             )
                         }
 
+                        if (state.builderTool == BuilderTool.DRAW_ROAD) {
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .height(18.dp)
+                                    .background(BorderSubtle)
+                            )
+                            MiniSelectorChip(
+                                label = stringResource(R.string.bridge_mode_label),
+                                selected = state.isBridgeDrawMode,
+                                accent = SignalAmber,
+                                tag = "toggle_bridge_draw_mode",
+                                onClick = onToggleBridgeDrawMode
+                            )
+                        }
+
                         if (state.builderTool == BuilderTool.DRAW_ROAD && state.roadDrawMode == RoadDrawMode.CURVE && curveStage > 0) {
                             Row(
                                 modifier = Modifier
@@ -812,6 +1066,143 @@ fun WorldBuilderOverlay(
                             ) {
                                 Icon(Icons.Rounded.Close, contentDescription = "Cancel curve", tint = CrispWhite, modifier = Modifier.size(12.dp))
                                 Text("Cancel", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = CrispWhite)
+                            }
+                        }
+                    }
+                } else if (state.builderTool == BuilderTool.SCULPT_TERRAIN) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(TelemetrySurfaceGlass)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TerrainBrushMode.entries.forEach { mode ->
+                            val accent = when (mode) {
+                                TerrainBrushMode.RAISE -> ThrottleEmerald
+                                TerrainBrushMode.LOWER -> ApexOrange
+                                TerrainBrushMode.FLATTEN -> SignalAmber
+                                TerrainBrushMode.SMOOTH -> ApexCyan
+                            }
+                            MiniSelectorChip(
+                                label = mode.label,
+                                selected = state.terrainBrushMode == mode,
+                                accent = accent,
+                                tag = "terrain_mode_${mode.name.lowercase()}",
+                                onClick = { onSelectTerrainBrushMode(mode) }
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(BorderSubtle)
+                        )
+                        MiniSelectorChip(
+                            label = stringResource(R.string.terrain_preset_mountain),
+                            selected = false,
+                            accent = ThrottleEmerald,
+                            tag = "terrain_preset_mountain",
+                            onClick = onApplyTerrainMountain
+                        )
+                        MiniSelectorChip(
+                            label = stringResource(R.string.terrain_preset_hills),
+                            selected = false,
+                            accent = ApexCyan,
+                            tag = "terrain_preset_hills",
+                            onClick = onApplyTerrainHills
+                        )
+                        MiniSelectorChip(
+                            label = stringResource(R.string.terrain_preset_flat),
+                            selected = state.customWorld.terrain.isFlat,
+                            accent = BrakeCrimson,
+                            tag = "terrain_preset_flat",
+                            onClick = onResetTerrainFlat
+                        )
+                    }
+                }
+
+                // GENERATE / CLEAR DRAFT + MAGNET LOCK CONTROLS
+                if (state.builderTool == BuilderTool.DRAW_ROAD && (stagedRoadPoints.size >= 2 || magneticAnchor != null)) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(TelemetrySurfaceGlass)
+                            .border(
+                                1.2.dp,
+                                if (stagedRoadPoints.size >= 2) ThrottleEmerald else ApexCyan,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (stagedRoadPoints.size >= 2) {
+                            Row(
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ThrottleEmerald.copy(alpha = 0.34f))
+                                    .border(1.4.dp, ThrottleEmerald, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        val committed = stagedRoadPoints
+                                        onCommitRoadPoints(committed, state.roadType, true, state.isBridgeDrawMode)
+                                        resetActiveRoadDraft()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .testTag("generate_road_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Rounded.Check, contentDescription = "Generate road", tint = CrispWhite, modifier = Modifier.size(15.dp))
+                                Text(
+                                    text = "GENERATE",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = CrispWhite
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 32.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(BrakeCrimson.copy(alpha = 0.25f))
+                                    .border(1.dp, BrakeCrimson, RoundedCornerShape(8.dp))
+                                    .clickable { resetActiveRoadDraft() }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .testTag("clear_road_draft_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear draft road", tint = CrispWhite, modifier = Modifier.size(13.dp))
+                                Text("CLEAR", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = CrispWhite)
+                            }
+                        }
+
+                        if (magneticAnchor != null) {
+                            Row(
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(ApexCyan.copy(alpha = 0.24f))
+                                    .border(1.dp, ApexCyan, RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        magneticAnchor = null
+                                        if (stagedRoadPoints.isEmpty()) {
+                                            liveMeasureBadge = null
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("clear_magnet_anchor_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text("MAGNET LOCKED", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = ApexCyan)
+                                Icon(Icons.Rounded.Close, contentDescription = "Unlock magnetic anchor", tint = CrispWhite, modifier = Modifier.size(12.dp))
                             }
                         }
                     }
@@ -842,20 +1233,20 @@ fun WorldBuilderOverlay(
                     onClick = { onSelectTool(BuilderTool.DRAW_ROAD) }
                 )
                 BuilderToolButton(
+                    icon = AppIcons.Terrain,
+                    label = stringResource(R.string.tool_terrain),
+                    selected = state.builderTool == BuilderTool.SCULPT_TERRAIN,
+                    accent = ThrottleEmerald,
+                    tag = "tool_sculpt_terrain",
+                    onClick = { onSelectTool(BuilderTool.SCULPT_TERRAIN) }
+                )
+                BuilderToolButton(
                     icon = AppIcons.Apartment,
                     label = "Buildings",
                     selected = state.builderTool == BuilderTool.PLACE_BUILDING,
                     accent = ApexOrange,
                     tag = "tool_place_building",
                     onClick = { onSelectTool(BuilderTool.PLACE_BUILDING) }
-                )
-                BuilderToolButton(
-                    icon = AppIcons.ViewInAr,
-                    label = "3D GLB",
-                    selected = state.builderTool == BuilderTool.IMPORT_GLB,
-                    accent = ApexCyan,
-                    tag = "tool_import_glb",
-                    onClick = { onSelectTool(BuilderTool.IMPORT_GLB) }
                 )
                 BuilderToolButton(
                     icon = AppIcons.Flag,
@@ -1003,7 +1394,7 @@ fun WorldBuilderOverlay(
             ) {
                 StepMovePad(
                     stepSizeMeters = state.stepSizeMeters,
-                    hasSelectedBuilding = selectedBuilding != null || selectedGlb != null,
+                    hasSelectedBuilding = selectedBuilding != null,
                     stepTargetBuilding = stepTargetBuilding,
                     onToggleTarget = { stepTargetBuilding = !stepTargetBuilding },
                     onCycleStepSize = onCycleStepSize,
@@ -1027,7 +1418,7 @@ fun WorldBuilderOverlay(
                 }
             }
 
-            // BOTTOM-RIGHT: Car Spawn Inspector OR GLB Loader & Inspector OR Test Buildings Customizer Panel
+            // BOTTOM-RIGHT: Car Spawn Inspector OR Terrain Inspector OR Buildings Customizer Panel
             if (state.builderTool == BuilderTool.SET_SPAWN) {
                 CarSpawnInspectorPanel(
                     spawnX = state.customWorld.carSpawnX,
@@ -1043,28 +1434,26 @@ fun WorldBuilderOverlay(
                         .width(226.dp)
                         .padding(top = 86.dp)
                 )
-            } else if (state.builderTool == BuilderTool.IMPORT_GLB ||
-                (selectedGlb != null && state.builderTool != BuilderTool.BULLDOZE)
-            ) {
-                GlbModelManagerPanel(
-                    models = state.importedGlbModels,
-                    activeModelId = state.activeGlbModelId,
-                    selectedPlacement = selectedGlb,
-                    templateScale = state.glbTemplateScale,
-                    templateYawRad = state.glbTemplateYawRad,
-                    isImporting = state.isImportingGlb,
-                    statusMessage = state.glbImportStatusMessage,
-                    onPickPackageFile = onPickGlbPackageFile,
-                    onImportUrl = onImportGlbUrl,
-                    onSelectModel = onSelectGlbLibraryModel,
-                    onDeleteLibraryModel = onDeleteGlbLibraryModel,
-                    onDropAtCenter = onPlaceActiveGlbAtCenter,
-                    onDuplicate = onDuplicateSelectedGlb,
-                    onUpdate = onUpdateSelectedGlb,
-                    onDeletePlacement = onDeleteSelectedGlb,
+            } else if (state.builderTool == BuilderTool.SCULPT_TERRAIN) {
+                val centerAlt = state.customWorld.terrain.sampleHeight(
+                    state.telemetry.camFocusX,
+                    state.telemetry.camFocusZ
+                )
+                TerrainInspectorPanel(
+                    brushMode = state.terrainBrushMode,
+                    brushRadius = state.terrainBrushRadius,
+                    brushStrength = state.terrainBrushStrength,
+                    centerAltMeters = centerAlt,
+                    minAltMeters = state.customWorld.terrain.minHeight,
+                    maxAltMeters = state.customWorld.terrain.maxHeight,
+                    onRadiusChange = onSetTerrainBrushRadius,
+                    onStrengthChange = onSetTerrainBrushStrength,
+                    onApplyMountain = onApplyTerrainMountain,
+                    onApplyHills = onApplyTerrainHills,
+                    onResetFlat = onResetTerrainFlat,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .width(246.dp)
+                        .width(226.dp)
                         .padding(top = 86.dp)
                 )
             } else if (state.builderTool == BuilderTool.PLACE_BUILDING ||
@@ -1080,7 +1469,7 @@ fun WorldBuilderOverlay(
                     onDelete = onDeleteSelectedBuilding,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .width(216.dp)
+                        .width(232.dp)
                         .padding(top = 86.dp)
                 )
             }
@@ -1277,6 +1666,19 @@ private fun BuildingCustomizerPanel(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var selectedCategory by remember {
+        mutableStateOf(
+            TestBuildingPresets.all.firstOrNull { it.shape == building.shape && it.name == building.label }?.category
+                ?: TestBuildingPresets.all.firstOrNull { it.shape == building.shape }?.category
+                ?: BuildingCategory.BUILDING
+        )
+    }
+    LaunchedEffect(building.label, building.shape) {
+        TestBuildingPresets.all.firstOrNull { it.shape == building.shape && it.name == building.label }?.category?.let {
+            selectedCategory = it
+        }
+    }
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
@@ -1291,15 +1693,24 @@ private fun BuildingCustomizerPanel(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (hasSelection) "EDIT ${building.label.uppercase()}" else "BUILDINGS",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = ApexOrange,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (hasSelection) "EDIT ${building.label.uppercase()}" else "CITY ASSETS",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ApexOrange,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (building.shape.driveUnder) {
+                    Text(
+                        text = "DRIVE-UNDER • ROADS SNAP",
+                        fontSize = 7.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = ThrottleEmerald
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -1351,13 +1762,43 @@ private fun BuildingCustomizerPanel(
             }
         }
 
+        // Category Switcher: Buildings vs Structures
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            BuildingCategory.entries.forEach { cat ->
+                val isCat = selectedCategory == cat
+                val accent = if (cat == BuildingCategory.BUILDING) ApexOrange else ApexCyan
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 28.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (isCat) accent.copy(alpha = 0.28f) else Color(0xFF1A2230))
+                        .border(1.dp, if (isCat) accent else BorderSubtle, RoundedCornerShape(7.dp))
+                        .clickable { selectedCategory = cat }
+                        .padding(vertical = 4.dp)
+                        .testTag("category_${cat.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = cat.label.uppercase(),
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isCat) CrispWhite else MutedSlate
+                    )
+                }
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            TestBuildingPresets.all.forEach { preset ->
+            TestBuildingPresets.all.filter { it.category == selectedCategory }.forEach { preset ->
                 val isMatch = building.label == preset.name
                 Box(
                     modifier = Modifier
@@ -1641,569 +2082,7 @@ private fun isPointInBuilding(b: CustomBuilding, wx: Float, wz: Float): Boolean 
     return abs(lx) <= b.width * 0.5f + 2.2f && abs(lz) <= b.length * 0.5f + 2.2f
 }
 
-private fun isPointInGlbPlacement(m: CustomGlbPlacement, wx: Float, wz: Float): Boolean {
-    val dx = wx - m.x
-    val dz = wz - m.z
-    val c = cos(m.yawRad)
-    val s = sin(m.yawRad)
-    val lx = dx * c - dz * s
-    val lz = dx * s + dz * c
-    return abs(lx) <= m.effectiveWidth * 0.5f + 2.4f && abs(lz) <= m.effectiveLength * 0.5f + 2.4f
-}
-
 private fun hypot2(dx: Float, dz: Float): Float = sqrt(dx * dx + dz * dz)
-
-@Composable
-private fun GlbModelManagerPanel(
-    models: List<ImportedGlbSummary>,
-    activeModelId: String?,
-    selectedPlacement: CustomGlbPlacement?,
-    templateScale: Float,
-    templateYawRad: Float,
-    isImporting: Boolean,
-    statusMessage: String?,
-    onPickPackageFile: () -> Unit,
-    onImportUrl: (String) -> Unit,
-    onSelectModel: (String) -> Unit,
-    onDeleteLibraryModel: (String) -> Unit,
-    onDropAtCenter: () -> Unit,
-    onDuplicate: () -> Unit,
-    onUpdate: ((CustomGlbPlacement) -> CustomGlbPlacement) -> Unit,
-    onDeletePlacement: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val activeScale = selectedPlacement?.scale ?: templateScale
-    val activeYawRad = selectedPlacement?.yawRad ?: templateYawRad
-    val deg = ((Math.toDegrees(activeYawRad.toDouble()).toFloat() % 360f) + 360f) % 360f
-    var showUrlBox by remember { mutableStateOf(false) }
-    var urlInput by remember { mutableStateOf("") }
-
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(TelemetrySurfaceGlass)
-            .border(1.2.dp, ApexCyan.copy(alpha = 0.72f), RoundedCornerShape(14.dp))
-            .padding(horizontal = 9.dp, vertical = 8.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = if (selectedPlacement != null) "EDIT ${selectedPlacement.label.uppercase()}" else "3D GLB LOADER",
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = ApexCyan,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            if (selectedPlacement != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(ApexCyan.copy(alpha = 0.22f))
-                            .border(1.dp, ApexCyan.copy(alpha = 0.7f), RoundedCornerShape(7.dp))
-                            .clickable(onClick = onDuplicate)
-                            .testTag("duplicate_glb_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(AppIcons.ContentCopy, contentDescription = "Duplicate 3D GLB", tint = ApexCyan, modifier = Modifier.size(14.dp))
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(BrakeCrimson.copy(alpha = 0.25f))
-                            .clickable(onClick = onDeletePlacement)
-                            .testTag("delete_selected_glb_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Delete, contentDescription = "Delete 3D GLB", tint = BrakeCrimson, modifier = Modifier.size(15.dp))
-                    }
-                }
-            }
-        }
-
-        // Primary Import Actions: Local Device File (.glb / .zip up to 256MB) + Direct HTTPS URL
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1.15f)
-                    .defaultMinSize(minHeight = 36.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(ApexCyan.copy(alpha = if (isImporting) 0.12f else 0.26f))
-                    .border(1.2.dp, ApexCyan, RoundedCornerShape(9.dp))
-                    .clickable(enabled = !isImporting, onClick = onPickPackageFile)
-                    .padding(horizontal = 6.dp, vertical = 5.dp)
-                    .testTag("import_glb_zip_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Icon(AppIcons.UploadFile, contentDescription = "Import local GLB or ZIP", tint = CrispWhite, modifier = Modifier.size(14.dp))
-                Text(
-                    text = " FILE .GLB/.ZIP",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = CrispWhite,
-                    maxLines = 1
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .weight(0.85f)
-                    .defaultMinSize(minHeight = 36.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (showUrlBox) SignalAmber.copy(alpha = 0.28f) else ApexOrange.copy(alpha = 0.22f))
-                    .border(1.2.dp, if (showUrlBox) SignalAmber else ApexOrange, RoundedCornerShape(9.dp))
-                    .clickable(enabled = !isImporting) { showUrlBox = !showUrlBox }
-                    .padding(horizontal = 6.dp, vertical = 5.dp)
-                    .testTag("toggle_import_glb_url_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Icon(AppIcons.CloudDownload, contentDescription = "Import GLB from URL", tint = CrispWhite, modifier = Modifier.size(14.dp))
-                Text(
-                    text = " URL",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = CrispWhite,
-                    maxLines = 1
-                )
-            }
-        }
-
-        if (showUrlBox) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(Color(0xFF131A26))
-                    .border(1.dp, ApexOrange.copy(alpha = 0.65f), RoundedCornerShape(9.dp))
-                    .padding(6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                OutlinedTextField(
-                    value = urlInput,
-                    onValueChange = { urlInput = it },
-                    singleLine = true,
-                    placeholder = { Text("https://.../map.glb or .zip", fontSize = 9.sp, color = MutedSlate) },
-                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 10.sp, color = CrispWhite),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = ApexCyan,
-                        unfocusedBorderColor = BorderSubtle,
-                        cursorColor = ApexCyan
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("glb_url_input")
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 30.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(ThrottleEmerald.copy(alpha = 0.28f))
-                            .border(1.dp, ThrottleEmerald, RoundedCornerShape(7.dp))
-                            .clickable(enabled = !isImporting && urlInput.isNotBlank()) {
-                                showUrlBox = false
-                                onImportUrl(urlInput)
-                            }
-                            .testTag("glb_url_download_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("DOWNLOAD", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = CrispWhite)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 30.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(Color(0xFF1F2937))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(7.dp))
-                            .clickable { showUrlBox = false }
-                            .padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("CANCEL", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = MutedSlate)
-                    }
-                }
-            }
-        }
-
-        if (isImporting) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp)),
-                color = ApexCyan,
-                trackColor = BorderSubtle
-            )
-        }
-
-        if (!statusMessage.isNullOrBlank()) {
-            val isErr = statusMessage.startsWith("Import error")
-            val bannerCol = when {
-                isImporting -> ApexCyan
-                isErr -> BrakeCrimson
-                else -> ThrottleEmerald
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(bannerCol.copy(alpha = 0.22f))
-                    .border(1.dp, bannerCol, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 7.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = statusMessage,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = CrispWhite,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
-        if (models.isEmpty()) {
-            Text(
-                text = "Load any .glb or .zip (GLB + PNGs) straight from device storage or URL — supports 100-150 MB+ full maps at 1:1 driveable scale.",
-                fontSize = 9.sp,
-                color = MutedSlate,
-                lineHeight = 12.sp
-            )
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                models.forEach { summary ->
-                    val isSelected = summary.modelId == activeModelId
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) ApexCyan.copy(alpha = 0.26f) else Color(0xFF1A2230))
-                            .border(1.dp, if (isSelected) ApexCyan else BorderSubtle, RoundedCornerShape(8.dp))
-                            .clickable { onSelectModel(summary.modelId) }
-                            .padding(start = 7.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
-                            .testTag("glb_model_chip_${summary.modelId}"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Column {
-                            Text(
-                                text = summary.name.take(16),
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = CrispWhite,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = "${summary.triangleCount}t • ${summary.textureCount}tex",
-                                fontSize = 8.sp,
-                                color = MutedSlate
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clip(RoundedCornerShape(5.dp))
-                                .clickable { onDeleteLibraryModel(summary.modelId) }
-                                .testTag("remove_glb_library_${summary.modelId}"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Remove imported GLB", tint = MutedSlate, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Tap map or drop:",
-                    fontSize = 9.sp,
-                    color = MutedSlate
-                )
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(ThrottleEmerald.copy(alpha = 0.25f))
-                        .border(1.dp, ThrottleEmerald, RoundedCornerShape(7.dp))
-                        .clickable(onClick = onDropAtCenter)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                        .testTag("drop_glb_at_center_button"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("+ DROP GLB", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = CrispWhite)
-                }
-            }
-
-            if (selectedPlacement != null) {
-                val isSolid = selectedPlacement.solidCollision
-                val activeOffsetY = selectedPlacement.offsetY
-                val sizeLabel = "${selectedPlacement.effectiveWidth.roundToInt()}×${selectedPlacement.effectiveLength.roundToInt()}×${selectedPlacement.effectiveHeight.roundToInt()}m"
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (isSolid) ApexOrange.copy(alpha = 0.18f) else ThrottleEmerald.copy(alpha = 0.20f))
-                        .border(1.dp, if (isSolid) ApexOrange else ThrottleEmerald, RoundedCornerShape(8.dp))
-                        .clickable { onUpdate { m -> m.copy(solidCollision = !m.solidCollision) } }
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
-                        .testTag("toggle_glb_collision_button"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Shield,
-                            contentDescription = "Collision Mode",
-                            tint = if (isSolid) ApexOrange else ThrottleEmerald,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Column {
-                            Text(
-                                text = if (isSolid) "MODE: SOLID PROP" else "MODE: DRIVEABLE MAP",
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = CrispWhite
-                            )
-                            Text(
-                                text = sizeLabel,
-                                fontSize = 8.sp,
-                                color = MutedSlate
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (isSolid) "BOX" else "DRIVE",
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (isSolid) ApexOrange else ThrottleEmerald
-                    )
-                }
-
-                // Vertical Ground Alignment (Height Y)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val yDisp = (activeOffsetY * 10f).roundToInt() / 10f
-                    Text(
-                        text = "Ground Y: ${yDisp}m",
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = CrispWhite
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(ThrottleEmerald.copy(alpha = 0.22f))
-                                .border(1.dp, ThrottleEmerald, RoundedCornerShape(5.dp))
-                                .clickable {
-                                    onUpdate { m ->
-                                        val auto = if (abs(m.suggestedOffsetY) > 0.05f) m.suggestedOffsetY * m.scale else 0f
-                                        m.copy(offsetY = auto)
-                                    }
-                                }
-                                .padding(horizontal = 5.dp, vertical = 2.dp)
-                                .testTag("auto_ground_glb_button")
-                        ) {
-                            Text("AUTO", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ThrottleEmerald)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(Color(0xFF1E293B))
-                                .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                                .clickable { onUpdate { m -> m.copy(offsetY = 0f) } }
-                                .padding(horizontal = 5.dp, vertical = 2.dp)
-                                .testTag("zero_ground_glb_button")
-                        ) {
-                            Text("0m", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ApexCyan)
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    listOf(-10f to "-10", -1f to "-1", 1f to "+1", 10f to "+10").forEach { (delta, lbl) ->
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(Color(0xFF1E293B))
-                                .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                                .clickable { onUpdate { m -> m.copy(offsetY = m.offsetY + delta) } }
-                                .padding(vertical = 2.dp)
-                                .testTag("nudge_glb_y_$lbl"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(lbl, fontSize = 8.sp, fontWeight = FontWeight.Bold, color = CrispWhite)
-                        }
-                    }
-                }
-                val yMin = minOf(-80f, activeOffsetY - 10f).coerceAtLeast(-500f)
-                val yMax = maxOf(80f, activeOffsetY + 10f).coerceAtMost(500f)
-                Slider(
-                    value = activeOffsetY.coerceIn(yMin, yMax),
-                    onValueChange = { v -> onUpdate { it.copy(offsetY = v) } },
-                    valueRange = yMin..yMax,
-                    modifier = Modifier.height(20.dp),
-                    colors = SliderDefaults.colors(
-                        thumbColor = ThrottleEmerald,
-                        activeTrackColor = ThrottleEmerald,
-                        inactiveTrackColor = BorderSubtle
-                    )
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Scale: ${((activeScale * 100f).roundToInt() / 100f)}x",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = CrispWhite
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1E293B))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                            .clickable { onUpdate { m -> m.copy(scale = (m.scale * 0.5f).coerceAtLeast(0.05f)) } }
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                            .testTag("halve_glb_scale")
-                    ) {
-                        Text("÷2", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = CrispWhite)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1E293B))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                            .clickable { onUpdate { m -> m.copy(scale = 1.0f) } }
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                            .testTag("reset_glb_scale_1x")
-                    ) {
-                        Text("1:1", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ApexCyan)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1E293B))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                            .clickable { onUpdate { m -> m.copy(scale = (m.scale * 2f).coerceAtMost(200f)) } }
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                            .testTag("double_glb_scale")
-                    ) {
-                        Text("×2", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ApexOrange)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1E293B))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                            .clickable { onUpdate { m -> m.copy(scale = (m.scale * 5f).coerceAtMost(200f)) } }
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                            .testTag("quintuple_glb_scale")
-                    ) {
-                        Text("×5", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ThrottleEmerald)
-                    }
-                }
-            }
-            val scaleSliderMax = maxOf(25.0f, activeScale).coerceAtMost(200.0f)
-            Slider(
-                value = activeScale.coerceIn(0.05f, scaleSliderMax),
-                onValueChange = { v -> onUpdate { it.copy(scale = v) } },
-                valueRange = 0.05f..scaleSliderMax,
-                modifier = Modifier.height(20.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = ApexCyan,
-                    activeTrackColor = ApexCyan,
-                    inactiveTrackColor = BorderSubtle
-                )
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(text = "Rot: ${deg.roundToInt()}°", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = CrispWhite)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1E293B))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                            .clickable { onUpdate { m -> m.copy(yawRad = m.yawRad - (PI.toFloat() / 4f)) } }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                            .testTag("rotate_glb_ccw45")
-                    ) {
-                        Text("-45°", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ApexCyan)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFF1E293B))
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(5.dp))
-                            .clickable { onUpdate { m -> m.copy(yawRad = m.yawRad + (PI.toFloat() / 4f)) } }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                            .testTag("rotate_glb_cw45")
-                    ) {
-                        Text("+45°", fontSize = 8.sp, fontWeight = FontWeight.Bold, color = ApexCyan)
-                    }
-                }
-            }
-            Slider(
-                value = deg.coerceIn(0f, 360f),
-                onValueChange = { d ->
-                    val rad = Math.toRadians(d.toDouble()).toFloat()
-                    onUpdate { it.copy(yawRad = rad) }
-                },
-                valueRange = 0f..360f,
-                modifier = Modifier.height(20.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = ApexCyan,
-                    activeTrackColor = ApexCyan,
-                    inactiveTrackColor = BorderSubtle
-                )
-            )
-        }
-    }
-}
 
 @Composable
 private fun CarSpawnInspectorPanel(
@@ -2321,11 +2200,94 @@ private fun CarSpawnInspectorPanel(
             )
         )
         Text(
-            text = "Tap any street or GLB surface in 3D to move spawn. Press DRIVE HERE to launch from this spot.",
+            text = "Tap any street or ground surface in 3D to move spawn. Press DRIVE HERE to launch from this spot.",
             fontSize = 8.sp,
             color = MutedSlate,
             lineHeight = 11.sp
         )
     }
 }
+
+@Composable
+private fun TerrainInspectorPanel(
+    brushMode: TerrainBrushMode,
+    brushRadius: Float,
+    brushStrength: Float,
+    centerAltMeters: Float,
+    minAltMeters: Float,
+    maxAltMeters: Float,
+    onRadiusChange: (Float) -> Unit,
+    onStrengthChange: (Float) -> Unit,
+    onApplyMountain: () -> Unit,
+    onApplyHills: () -> Unit,
+    onResetFlat: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(TelemetrySurfaceGlass)
+            .border(1.2.dp, ThrottleEmerald.copy(alpha = 0.78f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.terrain_inspector_title),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            color = ThrottleEmerald
+        )
+        Text(
+            text = "Alt: ${centerAltMeters.roundToInt()}m • Range: ${minAltMeters.roundToInt()}..${maxAltMeters.roundToInt()}m",
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = CrispWhite
+        )
+        CompactSlider(
+            label = "Radius: ${brushRadius.roundToInt()}m",
+            value = brushRadius,
+            range = 8f..80f,
+            onValueChange = onRadiusChange
+        )
+        CompactSlider(
+            label = "Strength: ${String.format("%.1f", brushStrength)}m",
+            value = brushStrength,
+            range = 0.5f..8.0f,
+            onValueChange = onStrengthChange
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            MiniSelectorChip(
+                label = stringResource(R.string.terrain_preset_mountain),
+                selected = false,
+                accent = ThrottleEmerald,
+                tag = "inspector_preset_mountain",
+                onClick = onApplyMountain
+            )
+            MiniSelectorChip(
+                label = stringResource(R.string.terrain_preset_hills),
+                selected = false,
+                accent = ApexCyan,
+                tag = "inspector_preset_hills",
+                onClick = onApplyHills
+            )
+            MiniSelectorChip(
+                label = stringResource(R.string.terrain_preset_flat),
+                selected = false,
+                accent = BrakeCrimson,
+                tag = "inspector_preset_flat",
+                onClick = onResetFlat
+            )
+        }
+        Text(
+            text = "Mode: ${brushMode.label}. Draw roads across hills or toggle BRIDGE in Roads to span valleys.",
+            fontSize = 8.sp,
+            color = MutedSlate,
+            lineHeight = 11.sp
+        )
+    }
+}
+
 

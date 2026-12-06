@@ -35,6 +35,8 @@ class SmokeParticle {
     var alpha = 0f
     var age = 0f
     var maxAge = 0.9f
+    var isWaterSpray = false
+    var isDirtDust = false
 }
 
 class CarPhysicsEngine {
@@ -121,7 +123,26 @@ class CarPhysicsEngine {
     private var accumulator = 0f
     var groundHeightUnderCar: Float = 0f
         private set
+    private var prevSlopeGroundH = 0f
     private var rampSlopePitch = 0f
+    private var rampSlopeRoll = 0f
+
+    // Pre-allocated surface sample state (zero-alloc per 120Hz substep)
+    private var sampleOutY = 0f
+    private var sampleOutSlopeY = 0f
+    private var sampleOutIsOnRoad = false
+    private var sampleOutIsPaved = true
+    private var sampleOutOnBridge = false
+    private var sampleOutBridgeLatOffset = 0f
+    private var sampleOutBridgeHalfW = 0f
+    private var sampleOutBridgeRightX = 0f
+    private var sampleOutBridgeRightZ = 0f
+
+    // Track current drive surface at car center
+    var isOnRoadUnderCar: Boolean = true
+        private set
+    var isPavedRoadUnderCar: Boolean = true
+        private set
 
     private var hasPrevWheelPos = false
     private var prevRlX = 0f
@@ -147,10 +168,54 @@ class CarPhysicsEngine {
     @Volatile
     private var customBarriers: List<SolidBarrier> = emptyList()
 
-    @Volatile
-    var glbModelLookup: ((String) -> ParsedGlbModel?)? = null
+    private class RoadPhysicsCache(
+        val minX: Float,
+        val maxX: Float,
+        val minZ: Float,
+        val maxZ: Float,
+        val cumDist: FloatArray,
+        val totalLen: Float,
+        val startGroundY: Float,
+        val endGroundY: Float
+    )
 
-    private val glbColliders = HashMap<String, GlbSurfaceCollider>()
+    @Volatile
+    private var customRoadCaches: List<RoadPhysicsCache> = emptyList()
+
+    @Volatile
+    var activeWeather: WeatherDisaster = WeatherDisaster.CLEAR
+        private set
+
+    @Volatile
+    private var pendingCollisionImpact: Float = 0f
+
+    @Volatile
+    private var pendingLandingImpact: Float = 0f
+
+    @Volatile
+    private var pendingPropHit: Boolean = false
+
+    fun setWeatherState(weather: WeatherDisaster) {
+        activeWeather = weather
+    }
+
+    fun consumePendingCollisionImpact(): Float {
+        val v = pendingCollisionImpact
+        pendingCollisionImpact = 0f
+        return v
+    }
+
+    fun consumePendingLandingImpact(): Float {
+        val v = pendingLandingImpact
+        pendingLandingImpact = 0f
+        return v
+    }
+
+    fun consumePendingPropHit(): Boolean {
+        val v = pendingPropHit
+        pendingPropHit = false
+        return v
+    }
 
     val activeRamps: List<TestRamp>
         get() = if (worldMode == WorldMode.CUSTOM_WORLD) emptyList() else world.ramps
@@ -161,22 +226,32 @@ class CarPhysicsEngine {
     val activeProps: List<DynamicProp>
         get() = if (worldMode == WorldMode.CUSTOM_WORLD) emptyList() else world.props
 
-    fun registerGlbCollider(modelId: String, model: ParsedGlbModel) {
-        synchronized(glbColliders) {
-            glbColliders[modelId] = GlbSurfaceCollider.build(model)
-        }
-    }
-
     fun setWorldState(mode: WorldMode, data: CustomWorldData) {
-        if (worldMode == mode && lastCustomWorldVersion == data.version) return
+        if (worldMode == mode && customWorld === data && lastCustomWorldVersion == data.version) return
         worldMode = mode
         customWorld = data
         lastCustomWorldVersion = data.version
         customBarriers = data.toBarriers()
-        if (mode == WorldMode.CUSTOM_WORLD && data.customModels.isNotEmpty()) {
-            val activeIds = data.customModels.mapTo(HashSet()) { it.modelId }
-            synchronized(glbColliders) {
-                glbColliders.keys.retainAll(activeIds)
+        customRoadCaches = data.roads.map { road ->
+            if (road.points.size < 2) {
+                RoadPhysicsCache(0f, 0f, 0f, 0f, FloatArray(0), 0f, 0f, 0f)
+            } else {
+                var minX = Float.POSITIVE_INFINITY
+                var maxX = Float.NEGATIVE_INFINITY
+                var minZ = Float.POSITIVE_INFINITY
+                var maxZ = Float.NEGATIVE_INFINITY
+                for (p in road.points) {
+                    if (p.x < minX) minX = p.x
+                    if (p.x > maxX) maxX = p.x
+                    if (p.z < minZ) minZ = p.z
+                    if (p.z > maxZ) maxZ = p.z
+                }
+                val pad = road.width * 0.5f + 0.55f
+                val cum = RoadSurfaceSampler.computeCumulativeDistances(road.points)
+                val totalLen = cum.lastOrNull() ?: 0f
+                val sGY = data.terrain.sampleHeight(road.points.first().x, road.points.first().z)
+                val eGY = data.terrain.sampleHeight(road.points.last().x, road.points.last().z)
+                RoadPhysicsCache(minX - pad, maxX + pad, minZ - pad, maxZ + pad, cum, totalLen, sGY, eGY)
             }
         }
     }
@@ -206,7 +281,11 @@ class CarPhysicsEngine {
         omega = 0f
         isAirborne = false
         groundHeightUnderCar = deckH
+        prevSlopeGroundH = sampleOutSlopeY
         rampSlopePitch = 0f
+        rampSlopeRoll = 0f
+        isOnRoadUnderCar = sampleOutIsOnRoad
+        isPavedRoadUnderCar = sampleOutIsPaved
         steerAngleRad = 0f
         pitchRad = 0f
         rollRad = 0f
@@ -237,7 +316,11 @@ class CarPhysicsEngine {
         omega = 0f
         isAirborne = false
         groundHeightUnderCar = deckH
+        prevSlopeGroundH = sampleOutSlopeY
         rampSlopePitch = 0f
+        rampSlopeRoll = 0f
+        isOnRoadUnderCar = sampleOutIsOnRoad
+        isPavedRoadUnderCar = sampleOutIsPaved
         steerAngleRad = 0f
         wheelSpinRad = 0f
         pitchRad = 0f
@@ -258,6 +341,9 @@ class CarPhysicsEngine {
         hasPrevWheelPos = false
         for (s in skidMarks) s.active = false
         for (p in smokeParticles) p.active = false
+        pendingCollisionImpact = 0f
+        pendingLandingImpact = 0f
+        pendingPropHit = false
         world.resetAll()
     }
 
@@ -384,6 +470,13 @@ class CarPhysicsEngine {
         var driveForce = 0f
         var brakeForce = 0f
 
+        val cw = customWorld
+        val offRoadSurface = (worldMode == WorldMode.CUSTOM_WORLD && !isOnRoadUnderCar && !cw.terrain.isFlat) ||
+            (worldMode == WorldMode.CUSTOM_WORLD && isOnRoadUnderCar && !isPavedRoadUnderCar)
+        val climbingBoost = if (!isAirborne && !reverseEngaged && throttle > 0.1f && rampSlopePitch > 0.04f) {
+            1.0f + min(0.85f, sin(rampSlopePitch) * 2.25f)
+        } else 1.0f
+
         if (!isAirborne) {
             if (reverseEngaged) {
                 val revThrottle = brake
@@ -392,7 +485,7 @@ class CarPhysicsEngine {
                 }
                 if (throttle > 0.05f) brakeForce = throttle * 10200f
             } else {
-                driveForce = throttle * baseTorque * activeRatio * finalDrive * limiterCut * shiftCut / wheelRadius
+                driveForce = throttle * baseTorque * climbingBoost * activeRatio * finalDrive * limiterCut * shiftCut / wheelRadius
                 if (brake > 0.05f) brakeForce = brake * 12400f
             }
         }
@@ -435,11 +528,19 @@ class CarPhysicsEngine {
         val isCounterSteering = (vLat * steerAngleRad > 0f) && abs(vLat) > 1.5f
         val frontBiteBoost = if (isCounterSteering) 1.14f else 1.0f
 
-        val muFront = 1.38f * modeGripFront * frontBiteBoost
-        val muRear = 1.34f * modeGripRear * handbrakeRearGrip
+        val weather = activeWeather
+        val speedHydroplaneLoss = if (weather.roadWetness > 0.25f) {
+            1.0f - ((speed - 14f).coerceIn(0f, 36f) / 36f) * 0.14f * weather.roadWetness
+        } else 1.0f
+        val weatherGrip = weather.tireGripScale * speedHydroplaneLoss
 
-        val stiffnessFront = if (driveMode == DriveMode.DRIFT) 10.6f else 9.8f
-        val stiffnessRear = if (driveMode == DriveMode.DRIFT) 8.2f else 9.4f
+        val terrainGripScale = if (offRoadSurface) 0.80f else 1.0f
+        val muFront = 1.38f * modeGripFront * frontBiteBoost * weatherGrip * terrainGripScale
+        val muRear = 1.34f * modeGripRear * handbrakeRearGrip * weatherGrip * terrainGripScale
+
+        val wetStiffnessScale = if (weather.roadWetness > 0.2f) 1.0f - 0.18f * weather.roadWetness else 1.0f
+        val stiffnessFront = (if (driveMode == DriveMode.DRIFT) 10.6f else 9.8f) * wetStiffnessScale
+        val stiffnessRear = (if (driveMode == DriveMode.DRIFT) 8.2f else 9.4f) * wetStiffnessScale
 
         val latForceFront = -loadFront * muFront * pacejkaTireCurve(alphaFront, stiffnessFront) * gripScale
         val latForceRear = -loadRear * muRear * pacejkaTireCurve(alphaRear, stiffnessRear) * gripScale
@@ -455,17 +556,23 @@ class CarPhysicsEngine {
         } else 1.0f
         val effectiveLatRear = latForceRear * throttleCoupling
 
-        // 6. Longitudinal forces (gentle handbrake momentum preservation)
-        val maxRearDriveTraction = loadRear * muRear * (1.28f + 0.20f * handbrakeBlend)
+        // 6. Longitudinal forces (gentle handbrake momentum preservation + slope gravity + off-road drag)
+        val maxRearDriveTraction = loadRear * muRear * (1.35f + 0.20f * handbrakeBlend)
         val clampedDrive = driveForce.coerceIn(-maxRearDriveTraction, maxRearDriveTraction)
 
-        val dragForce = -dragCoeff * vLong * abs(vLong) - (if (isAirborne) 1.4f else rollingResistance) * vLong
+        val wetRollingBonus = if (!isAirborne && weather.roadWetness > 0.2f) 1.0f + 0.55f * weather.roadWetness else 1.0f
+        val offRoadRollBonus = if (!isAirborne && offRoadSurface) 1.65f else 1.0f
+        val dragForce = -dragCoeff * vLong * abs(vLong) -
+            (if (isAirborne) 1.4f else rollingResistance * wetRollingBonus * offRoadRollBonus) * vLong
         val handbrakeDrag = if (!isAirborne && abs(vLong) > 0.2f) -sign(vLong) * 1450f * handbrakeBlend else 0f
         val serviceBrake = if (abs(vLong) > 0.15f && !isAirborne) -sign(vLong) * brakeForce else 0f
+        val slopeGravityForce = if (!isAirborne && abs(rampSlopePitch) > 0.01f) {
+            -mass * 9.81f * sin(rampSlopePitch) * (if (climbingBoost > 1.05f) 0.58f else 0.92f)
+        } else 0f
 
         // Reduced steer scrub during active drift so slides carry speed naturally around corners
         val steerScrubFactor = if (driveMode == DriveMode.DRIFT || handbrakeBlend > 0.2f) 0.18f else 0.32f
-        val fLongTotal = clampedDrive + serviceBrake + handbrakeDrag + dragForce -
+        val fLongTotal = clampedDrive + serviceBrake + handbrakeDrag + dragForce + slopeGravityForce -
             abs(latForceFront * sin(steerAngleRad)) * steerScrubFactor * sign(vLong)
 
         val fLatTotal = latForceFront * cos(steerAngleRad) + effectiveLatRear
@@ -529,14 +636,66 @@ class CarPhysicsEngine {
         val rearAxleX = x - fwdX * lr
         val rearAxleZ = z - fwdZ * lr
 
-        val stepCapY = y + 2.25f
-        val maxRampH = sampleSurfaceHeight(x, z, maxStepUpY = stepCapY)
-        val frontH = sampleSurfaceHeight(frontAxleX, frontAxleZ, maxStepUpY = stepCapY)
-        val rearH = sampleSurfaceHeight(rearAxleX, rearAxleZ, maxStepUpY = stepCapY)
-        val prevGroundH = groundHeightUnderCar
-        groundHeightUnderCar = max(0f, max(maxRampH, (frontH + rearH) * 0.5f))
-        val targetRampPitch = atan2((frontH - rearH).toDouble(), (lf + lr).toDouble()).toFloat()
+        val stepCapY = y + 2.35f
+        val centerH = sampleSurfaceHeight(x, z, maxStepUpY = stepCapY)
+        val centerSlopeH = sampleOutSlopeY
+        isOnRoadUnderCar = sampleOutIsOnRoad
+        isPavedRoadUnderCar = sampleOutIsPaved
+        val onElevatedBridge = sampleOutOnBridge
+        val brLatOff = sampleOutBridgeLatOffset
+        val brHalfW = sampleOutBridgeHalfW
+        val brRx = sampleOutBridgeRightX
+        val brRz = sampleOutBridgeRightZ
+
+        // Bridge lateral parapet rail containment when elevated above ground/lower road
+        if (onElevatedBridge && brHalfW > 1.4f) {
+            val safeHalf = (brHalfW - 1.12f).coerceAtLeast(0.8f)
+            if (abs(brLatOff) > safeHalf) {
+                val excess = abs(brLatOff) - safeHalf
+                val pushSign = if (brLatOff > 0f) -1f else 1f
+                x += brRx * pushSign * excess
+                z += brRz * pushSign * excess
+                val outVx = worldVx * brRx * (-pushSign) + worldVz * brRz * (-pushSign)
+                if (outVx > 0f) {
+                    val adjVx = worldVx - outVx * 1.15f * brRx * (-pushSign)
+                    val adjVz = worldVz - outVx * 1.15f * brRz * (-pushSign)
+                    vLong = (adjVx * fwdX + adjVz * fwdZ) * 0.90f
+                    vLat = (adjVx * rightX + adjVz * rightZ) * 0.72f
+                    omega *= 0.68f
+                    if (outVx > 2.2f) {
+                        val mag = (outVx / 18f).coerceIn(0.2f, 0.85f)
+                        if (mag > pendingCollisionImpact) pendingCollisionImpact = mag
+                    }
+                }
+            }
+        }
+
+        // 4-wheel corner terrain/road sampling for true uphill pitch & cambered side-slope roll
+        val flH = sampleSurfaceHeight(x + fwdX * lf - rightX * wheelTrackHalf, z + fwdZ * lf - rightZ * wheelTrackHalf, maxStepUpY = stepCapY)
+        val flSlopeH = sampleOutSlopeY
+        val frH = sampleSurfaceHeight(x + fwdX * lf + rightX * wheelTrackHalf, z + fwdZ * lf + rightZ * wheelTrackHalf, maxStepUpY = stepCapY)
+        val frSlopeH = sampleOutSlopeY
+        val rlH = sampleSurfaceHeight(x - fwdX * lr - rightX * wheelTrackHalf, z - fwdZ * lr - rightZ * wheelTrackHalf, maxStepUpY = stepCapY)
+        val rlSlopeH = sampleOutSlopeY
+        val rrH = sampleSurfaceHeight(x - fwdX * lr + rightX * wheelTrackHalf, z - fwdZ * lr + rightZ * wheelTrackHalf, maxStepUpY = stepCapY)
+        val rrSlopeH = sampleOutSlopeY
+
+        val frontSlopeH = 0.5f * (flSlopeH + frSlopeH)
+        val rearSlopeH = 0.5f * (rlSlopeH + rrSlopeH)
+        val leftSlopeH = 0.5f * (flSlopeH + rlSlopeH)
+        val rightSlopeH = 0.5f * (frSlopeH + rrSlopeH)
+        val avg4H = 0.25f * (flH + frH + rlH + rrH)
+        val avg4SlopeH = 0.25f * (flSlopeH + frSlopeH + rlSlopeH + rrSlopeH)
+
+        groundHeightUnderCar = max(centerH, avg4H)
+        val slopeGroundH = max(centerSlopeH, avg4SlopeH)
+        val slopeDelta = slopeGroundH - prevSlopeGroundH
+        prevSlopeGroundH = slopeGroundH
+
+        val targetRampPitch = atan2((frontSlopeH - rearSlopeH).toDouble(), (lf + lr).toDouble()).toFloat()
+        val targetRampRoll = atan2((rightSlopeH - leftSlopeH).toDouble(), (2f * wheelTrackHalf).toDouble()).toFloat()
         rampSlopePitch += (targetRampPitch - rampSlopePitch) * min(1f, 18f * dt)
+        rampSlopeRoll += (targetRampRoll - rampSlopeRoll) * min(1f, 18f * dt)
 
         vy -= gravity * dt
         y += vy * dt
@@ -544,15 +703,19 @@ class CarPhysicsEngine {
         if (y <= groundHeightUnderCar) {
             val landingImpact = -vy
             y = groundHeightUnderCar
-            val groundRiseRate = (groundHeightUnderCar - prevGroundH) / dt
-            vy = max(0f, groundRiseRate.coerceAtMost(9.5f))
+            vy = if (slopeDelta > 0.001f && vLong > 0.8f && (targetRampPitch > 0.02f || slopeDelta > 0.025f)) {
+                (slopeDelta / dt).coerceIn(0f, 9.5f)
+            } else {
+                0f
+            }
             if (isAirborne && landingImpact > 2.4f) {
                 pitchVel -= landingImpact * 0.14f
-                vy = landingImpact * 0.12f
+                vy = max(vy, landingImpact * 0.12f)
+                if (landingImpact > pendingLandingImpact) pendingLandingImpact = landingImpact
             }
             isAirborne = false
         } else {
-            isAirborne = (y - groundHeightUnderCar) > 0.16f
+            isAirborne = (y - groundHeightUnderCar) > 0.22f
         }
 
         resolveBarrierCollisions(fwdX, fwdZ, rightX, rightZ)
@@ -572,8 +735,11 @@ class CarPhysicsEngine {
 
         val stiff = tuning.suspensionStiffness.coerceIn(0.7f, 1.5f)
         val aeroPitch = if (isAirborne) (vy * 0.025f).coerceIn(-0.22f, 0.25f) else rampSlopePitch
-        val targetPitch = ((gLong * 0.028f / stiff) + aeroPitch).coerceIn(-0.35f, 0.35f)
-        val targetRoll = (gLat * 0.048f / stiff).coerceIn(-0.09f, 0.09f)
+        val offRoadVibPitch = if (!isAirborne && offRoadSurface && speed > 4f) {
+            sin(x * 1.9f + z * 2.1f) * 0.012f * (speed / 25f).coerceAtMost(1f)
+        } else 0f
+        val targetPitch = ((gLong * 0.028f / stiff) + aeroPitch + offRoadVibPitch).coerceIn(-0.62f, 0.62f)
+        val targetRoll = ((gLat * 0.048f / stiff) + rampSlopeRoll).coerceIn(-0.46f, 0.46f)
 
         val kSpring = 120f * stiff
         val cDamp = 15.5f
@@ -595,69 +761,148 @@ class CarPhysicsEngine {
     }
 
     fun sampleSurfaceHeight(wx: Float, wz: Float, maxStepUpY: Float? = null): Float {
-        var bestH = 0f
         if (worldMode == WorldMode.CUSTOM_WORLD) {
-            val roadH = sampleCustomRoadHeight(wx, wz)
-            if (roadH > bestH && (maxStepUpY == null || roadH <= maxStepUpY)) {
-                bestH = roadH
-            }
-            val models = customWorld.customModels
-            for (m in models) {
-                if (m.solidCollision) continue
-                val collider = getOrBuildGlbCollider(m.modelId) ?: continue
-                val hitY = collider.sampleWorldHeight(wx, wz, m, maxWorldY = maxStepUpY)
-                if (hitY != null && hitY > bestH) {
-                    bestH = hitY
-                }
-            }
-        } else {
-            for (ramp in activeRamps) {
-                val h = ramp.sampleHeight(wx, wz)
-                if (h > bestH && (maxStepUpY == null || h <= maxStepUpY)) {
-                    bestH = h
-                }
+            sampleCustomSurface(wx, wz, maxStepUpY)
+            return sampleOutY
+        }
+        var bestH = 0f
+        for (ramp in activeRamps) {
+            val h = ramp.sampleHeight(wx, wz)
+            if (h > bestH && (maxStepUpY == null || h <= maxStepUpY)) {
+                bestH = h
             }
         }
+        sampleOutY = bestH
+        sampleOutSlopeY = bestH
+        sampleOutIsOnRoad = true
+        sampleOutIsPaved = true
+        sampleOutOnBridge = false
         return bestH
     }
 
-    private fun getOrBuildGlbCollider(modelId: String): GlbSurfaceCollider? {
-        synchronized(glbColliders) {
-            glbColliders[modelId]?.let { return it }
-        }
-        val parsed = glbModelLookup?.invoke(modelId) ?: return null
-        val built = GlbSurfaceCollider.build(parsed)
-        synchronized(glbColliders) {
-            glbColliders[modelId] = built
-        }
-        return built
-    }
-
-    private fun sampleCustomRoadHeight(wx: Float, wz: Float): Float {
+    private fun sampleCustomSurface(wx: Float, wz: Float, maxStepUpY: Float?) {
         val cw = customWorld
+        val terrainY = cw.terrain.sampleHeight(wx, wz)
+        var bestH = terrainY
+        var bestSlopeH = terrainY
+        var foundRoad = false
+        var pavedRoad = false
+        var onBridge = false
+        var brLatOff = 0f
+        var brHalfW = 0f
+        var brRx = 0f
+        var brRz = 0f
+
         for (inter in cw.intersections) {
             val dx = wx - inter.x
             val dz = wz - inter.z
             val r = inter.trimRadius + 0.25f
-            if (dx * dx + dz * dz <= r * r) return 0.14f
+            if (dx * dx + dz * dz <= r * r) {
+                val deckY = terrainY + 0.045f
+                if (maxStepUpY == null || deckY <= maxStepUpY) {
+                    if (!foundRoad || deckY > bestH) {
+                        bestH = deckY
+                        bestSlopeH = terrainY
+                        foundRoad = true
+                        pavedRoad = !inter.isUnpaved
+                    }
+                }
+            }
         }
-        for (road in cw.roads) {
+
+        val caches = customRoadCaches
+        for (ri in cw.roads.indices) {
+            val cache = if (ri < caches.size) caches[ri] else null
+            if (cache != null) {
+                if (wx < cache.minX || wx > cache.maxX || wz < cache.minZ || wz > cache.maxZ) continue
+            }
+            val road = cw.roads[ri]
             val pts = road.points
             if (pts.size < 2) continue
             val halfW = road.width * 0.5f + 0.15f
             val hwSq = halfW * halfW
+
+            var bestDistSq = Float.POSITIVE_INFINITY
+            var bestSegIdx = -1
+            var bestT = 0f
+            var bestSegLen = 1f
+            var bestCx = wx
+            var bestCz = wz
+            var bestAbx = 0f
+            var bestAbz = 0f
+
             for (i in 0 until pts.lastIndex) {
                 val a = pts[i]; val b = pts[i + 1]
                 val abx = b.x - a.x; val abz = b.z - a.z
                 val lenSq = abx * abx + abz * abz
                 if (lenSq < 1e-5f) continue
                 val t = (((wx - a.x) * abx + (wz - a.z) * abz) / lenSq).coerceIn(0f, 1f)
-                val px = a.x + abx * t - wx
-                val pz = a.z + abz * t - wz
-                if (px * px + pz * pz <= hwSq) return 0.14f
+                val cx = a.x + abx * t
+                val cz = a.z + abz * t
+                val ddx = wx - cx
+                val ddz = wz - cz
+                val dSq = ddx * ddx + ddz * ddz
+                if (dSq <= hwSq && dSq < bestDistSq) {
+                    bestDistSq = dSq
+                    bestSegIdx = i
+                    bestT = t
+                    bestSegLen = sqrt(lenSq)
+                    bestCx = cx
+                    bestCz = cz
+                    bestAbx = abx
+                    bestAbz = abz
+                }
+            }
+
+            if (bestSegIdx >= 0) {
+                val deckY = if (road.isBridge && cache != null && cache.cumDist.size == pts.size) {
+                    val distAlong = cache.cumDist[bestSegIdx] + bestT * bestSegLen
+                    RoadSurfaceSampler.sampleRoadCenterY(
+                        road = road,
+                        terrain = cw.terrain,
+                        wx = bestCx,
+                        wz = bestCz,
+                        distAlong = distAlong,
+                        totalLen = cache.totalLen,
+                        startGroundY = cache.startGroundY,
+                        endGroundY = cache.endGroundY
+                    )
+                } else {
+                    terrainY + 0.045f
+                }
+
+                if (maxStepUpY == null || deckY <= maxStepUpY) {
+                    if (!foundRoad || deckY >= bestH) {
+                        bestH = deckY
+                        bestSlopeH = if (road.isBridge) max(terrainY, deckY - 0.045f) else terrainY
+                        foundRoad = true
+                        pavedRoad = road.roadType != RoadType.MUD
+                        val clearanceAboveGround = deckY - terrainY
+                        if (road.isBridge && clearanceAboveGround > 1.35f) {
+                            onBridge = true
+                            val rx = -bestAbz / bestSegLen
+                            val rz = bestAbx / bestSegLen
+                            brRx = rx
+                            brRz = rz
+                            brHalfW = road.width * 0.5f
+                            brLatOff = (wx - bestCx) * rx + (wz - bestCz) * rz
+                        } else {
+                            onBridge = false
+                        }
+                    }
+                }
             }
         }
-        return 0f
+
+        sampleOutY = bestH
+        sampleOutSlopeY = bestSlopeH
+        sampleOutIsOnRoad = foundRoad
+        sampleOutIsPaved = pavedRoad
+        sampleOutOnBridge = onBridge
+        sampleOutBridgeLatOffset = brLatOff
+        sampleOutBridgeHalfW = brHalfW
+        sampleOutBridgeRightX = brRx
+        sampleOutBridgeRightZ = brRz
     }
 
     /**
@@ -671,8 +916,11 @@ class CarPhysicsEngine {
 
     private fun resolveBarrierCollisions(fwdX: Float, fwdZ: Float, rightX: Float, rightZ: Float) {
         val carRadius = 1.12f
+        val cw = customWorld
+        val isCustom = worldMode == WorldMode.CUSTOM_WORLD && !cw.terrain.isFlat
         for (b in activeBarriers) {
-            if (y > b.height + 0.15f) continue
+            val baseY = if (isCustom) cw.terrain.sampleHeight(b.x, b.z) else 0f
+            if (y > baseY + b.height + 0.15f || y + 1.4f < baseY) continue
             val dx = x - b.x
             val dz = z - b.z
             val cosB = cos(b.yawRad)
@@ -708,6 +956,10 @@ class CarPhysicsEngine {
                     vLong = newVx * fwdX + newVz * fwdZ
                     vLat = newVx * rightX + newVz * rightZ
                     omega *= 0.65f
+                    if (vn < -1.5f) {
+                        val mag = (-vn / 18f).coerceIn(0.2f, 1.0f)
+                        if (mag > pendingCollisionImpact) pendingCollisionImpact = mag
+                    }
                 }
             }
         }
@@ -740,6 +992,7 @@ class CarPhysicsEngine {
                 if (!p.hitCounted) {
                     p.hitCounted = true
                     conesHit++
+                    pendingPropHit = true
                 }
 
                 val scrub = if (p.type == PropType.BARREL) 0.93f else 0.985f
@@ -771,9 +1024,9 @@ class CarPhysicsEngine {
                     p.x += p.vx * dt
                     p.y += p.vy * dt
                     p.z += p.vz * dt
-                    p.vx *= (1f - 1.8f * dt)
-                    p.vz *= (1f - 1.8f * dt)
-                    p.size += 1.55f * dt
+                    p.vx *= (1f - 2.1f * dt)
+                    p.vz *= (1f - 2.1f * dt)
+                    p.size += 1.72f * dt
                 }
             }
         }
@@ -787,6 +1040,9 @@ class CarPhysicsEngine {
         val rlZ = z - fwdZ * lr - rightZ * wheelTrackHalf
         val rrX = x - fwdX * lr + rightX * wheelTrackHalf
         val rrZ = z - fwdZ * lr + rightZ * wheelTrackHalf
+
+        val carSpeed = sqrt(vLong * vLong + vLat * vLat)
+        val offRoadDust = (worldMode == WorldMode.CUSTOM_WORLD && (!isOnRoadUnderCar && !customWorld.terrain.isFlat || isOnRoadUnderCar && !isPavedRoadUnderCar))
 
         if (rearSlipIntensity > 0.22f && !isAirborne && y < groundHeightUnderCar + 0.08f) {
             if (hasPrevWheelPos) {
@@ -807,15 +1063,34 @@ class CarPhysicsEngine {
                 hasPrevWheelPos = true
             }
 
-            smokeSpawnAccum += dt * (15f + 22f * rearSlipIntensity)
+            smokeSpawnAccum += dt * (18f + 26f * rearSlipIntensity)
             while (smokeSpawnAccum >= 1f) {
                 smokeSpawnAccum -= 1f
-                spawnSmoke(rlX, rlZ)
-                spawnSmoke(rrX, rrZ)
+                spawnSmoke(rlX, rlZ, isWaterSpray = activeWeather.roadWetness > 0.45f, isDirtDust = offRoadDust)
+                spawnSmoke(rrX, rrZ, isWaterSpray = activeWeather.roadWetness > 0.45f, isDirtDust = offRoadDust)
             }
         } else {
             hasPrevWheelPos = false
-            smokeSpawnAccum = 0f
+            val wet = activeWeather.roadWetness
+            if (wet > 0.25f && carSpeed > 6.5f && !isAirborne && y < groundHeightUnderCar + 0.08f) {
+                val sprayRate = dt * (8f + (carSpeed - 6.5f) * 0.85f * wet)
+                smokeSpawnAccum += sprayRate
+                while (smokeSpawnAccum >= 1f) {
+                    smokeSpawnAccum -= 1f
+                    spawnWaterSpray(rlX, rlZ, fwdX, fwdZ, carSpeed, wet)
+                    spawnWaterSpray(rrX, rrZ, fwdX, fwdZ, carSpeed, wet)
+                }
+            } else if (offRoadDust && carSpeed > 5.2f && !isAirborne && y < groundHeightUnderCar + 0.08f) {
+                val dustRate = dt * (6f + (carSpeed - 5.2f) * 0.75f)
+                smokeSpawnAccum += dustRate
+                while (smokeSpawnAccum >= 1f) {
+                    smokeSpawnAccum -= 1f
+                    spawnSmoke(rlX, rlZ, isWaterSpray = false, isDirtDust = true)
+                    spawnSmoke(rrX, rrZ, isWaterSpray = false, isDirtDust = true)
+                }
+            } else {
+                smokeSpawnAccum = 0f
+            }
         }
     }
 
@@ -838,20 +1113,44 @@ class CarPhysicsEngine {
         seg.age = 0f
     }
 
-    private fun spawnSmoke(wx: Float, wz: Float) {
+    private fun spawnSmoke(wx: Float, wz: Float, isWaterSpray: Boolean = false, isDirtDust: Boolean = false) {
         val p = smokeParticles[smokeHead]
         smokeHead = (smokeHead + 1) % smokeParticles.size
         p.active = true
-        p.x = wx + (nextRand() - 0.5f) * 0.24f
-        p.y = groundHeightUnderCar + 0.16f + nextRand() * 0.12f
-        p.z = wz + (nextRand() - 0.5f) * 0.24f
-        p.vx = (nextRand() - 0.5f) * 1.4f
-        p.vy = 0.75f + nextRand() * 0.85f
-        p.vz = (nextRand() - 0.5f) * 1.4f
-        p.size = 0.36f + nextRand() * 0.24f
-        p.alpha = 0.30f + rearSlipIntensity * 0.20f
+        p.isWaterSpray = isWaterSpray
+        p.isDirtDust = isDirtDust && !isWaterSpray
+        p.x = wx + (nextRand() - 0.5f) * 0.28f
+        p.y = groundHeightUnderCar + 0.14f + nextRand() * 0.12f
+        p.z = wz + (nextRand() - 0.5f) * 0.28f
+        p.vx = (nextRand() - 0.5f) * 1.15f
+        p.vy = 0.58f + nextRand() * 0.68f
+        p.vz = (nextRand() - 0.5f) * 1.15f
+        p.size = 0.42f + nextRand() * 0.28f
+        p.alpha = if (isWaterSpray) 0.26f + rearSlipIntensity * 0.18f else 0.34f + rearSlipIntensity * 0.22f
         p.age = 0f
-        p.maxAge = 0.65f + nextRand() * 0.4f
+        p.maxAge = if (isWaterSpray) 0.52f + nextRand() * 0.28f else 0.72f + nextRand() * 0.45f
+    }
+
+    private fun spawnWaterSpray(
+        wx: Float, wz: Float,
+        fwdX: Float, fwdZ: Float,
+        speed: Float, wetness: Float
+    ) {
+        val p = smokeParticles[smokeHead]
+        smokeHead = (smokeHead + 1) % smokeParticles.size
+        p.active = true
+        p.isWaterSpray = true
+        p.x = wx + (nextRand() - 0.5f) * 0.22f
+        p.y = groundHeightUnderCar + 0.10f + nextRand() * 0.10f
+        p.z = wz + (nextRand() - 0.5f) * 0.22f
+        val kick = (speed * 0.22f).coerceAtMost(4.5f)
+        p.vx = -fwdX * kick + (nextRand() - 0.5f) * 1.1f
+        p.vy = 0.72f + (speed * 0.045f).coerceAtMost(1.35f) + nextRand() * 0.45f
+        p.vz = -fwdZ * kick + (nextRand() - 0.5f) * 1.1f
+        p.size = 0.30f + nextRand() * 0.22f
+        p.alpha = (0.16f + 0.20f * wetness * (speed / 35f).coerceIn(0.2f, 1f)).coerceIn(0.14f, 0.38f)
+        p.age = 0f
+        p.maxAge = 0.40f + nextRand() * 0.25f
     }
 
     fun recordExternalPropHit() {
@@ -875,6 +1174,7 @@ class CarPhysicsEngine {
             val p = smokeParticles[smokeHead]
             smokeHead = (smokeHead + 1) % smokeParticles.size
             p.active = true
+            p.isWaterSpray = false
             p.x = wx + (nextRand() - 0.5f) * 1.1f
             p.y = wy + 0.3f + nextRand() * 0.65f
             p.z = wz + (nextRand() - 0.5f) * 1.1f

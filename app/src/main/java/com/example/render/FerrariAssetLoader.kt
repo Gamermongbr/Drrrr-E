@@ -38,7 +38,9 @@ data class FerrariF50Model(
     val rearHubX: Float = REAR_HUB_X,
     val rearHubY: Float = REAR_HUB_Y,
     val rearHubZ: Float = REAR_HUB_Z,
-    val rearRadius: Float = DEFAULT_REAR_RADIUS
+    val rearRadius: Float = DEFAULT_REAR_RADIUS,
+    val rearBumperZ: Float = 2.164f,
+    val tailSpanX: Float = 0.74f
 ) {
     fun release() {
         val bufIds = IntArray(batches.size * 2)
@@ -74,6 +76,16 @@ data class FerrariF50Model(
         const val REAR_HUB_Y = 0.330f
         const val REAR_HUB_Z = 1.289f
         const val DEFAULT_REAR_RADIUS = 0.330f
+
+        fun tailSpanXForPreset(preset: CarPreset): Float = when (preset) {
+            CarPreset.FERRARI_F50 -> 0.74f
+            CarPreset.LAMBORGHINI_COUNTACH -> 0.68f
+            CarPreset.BUGATTI_EB110 -> 0.61f
+            CarPreset.FERRARI_550_BARCHETTA -> 0.54f
+            CarPreset.PORSCHE_CARRERA_4S -> 0.56f
+            CarPreset.PORSCHE_930_TURBO -> 0.56f
+            CarPreset.JIOTTO_CASPITA -> 0.66f
+        }
     }
 }
 
@@ -91,6 +103,7 @@ object FerrariAssetLoader {
         var rearHubY = FerrariF50Model.REAR_HUB_Y
         var rearHubZ = FerrariF50Model.REAR_HUB_Z
         var rearRadius = FerrariF50Model.DEFAULT_REAR_RADIUS
+        var maxBodyZ = 1.85f
 
         context.assets.open(carPreset.assetPath).use { rawIn ->
             val dis = DataInputStream(BufferedInputStream(rawIn, 65536))
@@ -148,9 +161,13 @@ object FerrariAssetLoader {
                         pBb.get() // reserved pad byte
                         val qu = pBb.short.toInt() and 0xFFFF
                         val qv = pBb.short.toInt() and 0xFFFF
+                        val wz = minZ + qz * sZ
+                        if (groupId == FerrariF50Model.GROUP_BODY && wz > maxBodyZ) {
+                            maxBodyZ = wz
+                        }
                         fOut.put(minX + qx * sX)
                         fOut.put(minY + qy * sY)
-                        fOut.put(minZ + qz * sZ)
+                        fOut.put(wz)
                         fOut.put(nx)
                         fOut.put(ny)
                         fOut.put(nz)
@@ -162,6 +179,13 @@ object FerrariAssetLoader {
                 } else {
                     val vBytes = ByteArray(numVerts * 8 * 4)
                     dis.readFully(vBytes)
+                    if (groupId == FerrariF50Model.GROUP_BODY) {
+                        val leBb = ByteBuffer.wrap(vBytes).order(ByteOrder.LITTLE_ENDIAN)
+                        for (vi in 0 until numVerts) {
+                            val wz = leBb.getFloat(vi * 32 + 8)
+                            if (wz > maxBodyZ) maxBodyZ = wz
+                        }
+                    }
                     ByteBuffer.allocateDirect(vBytes.size).order(ByteOrder.nativeOrder()).apply {
                         put(vBytes)
                         position(0)
@@ -217,7 +241,9 @@ object FerrariAssetLoader {
             rearHubX = rearHubX,
             rearHubY = rearHubY,
             rearHubZ = rearHubZ,
-            rearRadius = rearRadius
+            rearRadius = rearRadius,
+            rearBumperZ = maxBodyZ.coerceIn(1.85f, 2.75f),
+            tailSpanX = FerrariF50Model.tailSpanXForPreset(carPreset)
         )
     }
 

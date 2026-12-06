@@ -62,6 +62,7 @@ import com.example.physics.GraphicsSettings
 import com.example.physics.ResolutionScale
 import com.example.physics.ShadowQuality
 import com.example.physics.TuningParams
+import com.example.physics.WeatherDisaster
 import com.example.ui.theme.ApexCyan
 import com.example.ui.theme.ApexOrange
 import com.example.ui.theme.BorderSubtle
@@ -88,6 +89,7 @@ fun SettingsOverlay(
     onClose: () -> Unit,
     onUpdateSettings: ((GraphicsSettings) -> GraphicsSettings) -> Unit,
     onSelectAtmosphere: (AtmospherePreset) -> Unit,
+    onSelectWeather: (WeatherDisaster) -> Unit,
     onSelectControlScheme: (ControlScheme) -> Unit,
     onUpdateTuning: ((TuningParams) -> TuningParams) -> Unit,
     onToggleAudio: (Boolean) -> Unit,
@@ -266,6 +268,7 @@ fun SettingsOverlay(
                             )
                             SettingsTab.GRAPHICS -> GraphicsTabContent(
                                 settings = s,
+                                onSelectWeather = onSelectWeather,
                                 onUpdateSettings = onUpdateSettings,
                                 onOpenEnhancedGraphics = onOpenEnhancedGraphics
                             )
@@ -279,6 +282,7 @@ fun SettingsOverlay(
                             SettingsTab.DEVELOPER -> DeveloperTabContent(
                                 settings = s,
                                 onSelectAtmosphere = onSelectAtmosphere,
+                                onSelectWeather = onSelectWeather,
                                 onUpdateSettings = onUpdateSettings
                             )
                         }
@@ -331,6 +335,11 @@ private fun DisplayTabContent(
             )
         }
     }
+    Text(
+        text = "Balanced (80%) lowers GPU pixel load and reduces device heating while keeping sharp car reflections.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MutedSlate
+    )
 
     SettingsSectionHeader("CAMERA & HUD")
     SettingsToggleRow(
@@ -352,6 +361,7 @@ private fun DisplayTabContent(
 @Composable
 private fun GraphicsTabContent(
     settings: GraphicsSettings,
+    onSelectWeather: (WeatherDisaster) -> Unit,
     onUpdateSettings: ((GraphicsSettings) -> GraphicsSettings) -> Unit,
     onOpenEnhancedGraphics: () -> Unit
 ) {
@@ -435,6 +445,34 @@ private fun GraphicsTabContent(
             )
         }
     }
+
+    SettingsSectionHeader("WEATHER & DISASTER CONDITIONS")
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        WeatherDisaster.entries.forEach { w ->
+            val accent = when (w) {
+                WeatherDisaster.CLEAR -> MutedSlate
+                WeatherDisaster.RAIN -> ApexCyan
+                WeatherDisaster.THUNDERSTORM -> SignalAmber
+            }
+            SettingsChip(
+                label = w.shortLabel,
+                selected = settings.weather == w,
+                accentColor = accent,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("weather_option_${w.name.lowercase()}"),
+                onClick = { onSelectWeather(w) }
+            )
+        }
+    }
+    Text(
+        text = settings.weather.subtitle,
+        style = MaterialTheme.typography.bodySmall,
+        color = MutedSlate
+    )
 
     SettingsSectionHeader("SHADOWS")
     SettingsToggleRow(
@@ -603,8 +641,32 @@ private fun ControlsTabContent(
 private fun DeveloperTabContent(
     settings: GraphicsSettings,
     onSelectAtmosphere: (AtmospherePreset) -> Unit,
+    onSelectWeather: (WeatherDisaster) -> Unit,
     onUpdateSettings: ((GraphicsSettings) -> GraphicsSettings) -> Unit
 ) {
+    SettingsSectionHeader("WEATHER & DISASTER SIMULATION")
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        WeatherDisaster.entries.forEach { w ->
+            val accent = when (w) {
+                WeatherDisaster.CLEAR -> MutedSlate
+                WeatherDisaster.RAIN -> ApexCyan
+                WeatherDisaster.THUNDERSTORM -> SignalAmber
+            }
+            SettingsChip(
+                label = w.shortLabel,
+                selected = settings.weather == w,
+                accentColor = accent,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("dev_weather_option_${w.name.lowercase()}"),
+                onClick = { onSelectWeather(w) }
+            )
+        }
+    }
+
     SettingsSectionHeader("ATMOSPHERE & SKY PRESETS")
     Text(
         text = "Switch time-of-day sky dome, volumetric clouds, sun disc, and ambient lighting live.",

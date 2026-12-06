@@ -24,4 +24,14 @@
     <string name="cd_weapon_fire">Fire equipped weapon</string>
     <string name="cd_weapon_reload">Reload weapon</string>
     <string name="cd_char_jump">Jump</string>
+    <string name="cd_cycle_weather">Cycle weather and disaster condition</string>
+    <string name="weather_disaster_title">Weather and Disaster</string>
+    <string name="tool_terrain">Terrain</string>
+    <string name="cd_tool_terrain">Terrain sculpting tool</string>
+    <string name="cd_bridge_mode">Toggle elevated overbridge road mode</string>
+    <string name="bridge_mode_label">BRIDGE</string>
+    <string name="terrain_inspector_title">TERRAIN &amp; ALTITUDES</string>
+    <string name="terrain_preset_mountain">Mountain</string>
+    <string name="terrain_preset_hills">Hills</string>
+    <string name="terrain_preset_flat">Flat</string>
 </resources>

@@ -6,6 +6,7 @@ import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import com.example.physics.AtmospherePreset
 import com.example.physics.BuildingPalette
+import com.example.physics.BuildingShape
 import com.example.physics.CameraController
 import com.example.physics.CameraMode
 import com.example.physics.CarLivery
@@ -16,17 +17,18 @@ import com.example.physics.CharacterInputs
 import com.example.physics.CharacterPhysicsEngine
 import com.example.physics.ControlInputs
 import com.example.physics.CustomBuilding
-import com.example.physics.CustomGlbPlacement
 import com.example.physics.CustomWorldData
 import com.example.physics.DriveMode
 import com.example.physics.GraphicsSettings
-import com.example.physics.ParsedGlbModel
 import com.example.physics.PlayerMode
 import com.example.physics.PropType
 import com.example.physics.RoadPolyline
+import com.example.physics.RoadSurfaceSampler
 import com.example.physics.RoadType
 import com.example.physics.SnapKind
 import com.example.physics.TelemetryState
+import com.example.physics.TerrainBrushMode
+import com.example.physics.TerrainField
 import com.example.physics.TuningParams
 import com.example.physics.Vec2
 import com.example.physics.WeaponType
@@ -34,7 +36,6 @@ import com.example.physics.WorldMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
@@ -50,13 +51,18 @@ import kotlin.math.sqrt
 
 data class BuilderPreviewData(
     val strokePoints: List<Vec2> = emptyList(),
-    val strokeWidth: Float = 8.0f,
+    val strokeWidth: Float = 8.5f,
+    val isBridgeDraft: Boolean = false,
     val snapPoint: Vec2? = null,
     val snapKind: SnapKind = SnapKind.NONE,
+    val magneticAnchor: Vec2? = null,
     val curveStart: Vec2? = null,
     val curveControl: Vec2? = null,
     val highlightedRoad: RoadPolyline? = null,
-    val highlightIsDelete: Boolean = false
+    val highlightIsDelete: Boolean = false,
+    val terrainBrushCenter: Vec2? = null,
+    val terrainBrushRadius: Float = 24f,
+    val terrainBrushMode: TerrainBrushMode? = null
 )
 
 private data class StaticMeshVbo(
@@ -74,7 +80,19 @@ private data class WeaponGpuVbos(
 class RacingGLRenderer(
     private val context: Context,
     private val onTelemetryUpdate: (TelemetryState) -> Unit,
-    private val onAudioUpdate: (rpm: Float, throttle: Float, slip: Float) -> Unit
+    private val onAudioUpdate: (
+        rpm: Float,
+        throttle: Float,
+        slip: Float,
+        speedKmh: Float,
+        isBraking: Boolean,
+        isAirborne: Boolean,
+        gearIndex: Int,
+        roadWetness: Float,
+        collisionImpact: Float,
+        landingImpact: Float,
+        propHit: Boolean
+    ) -> Unit
 ) : GLSurfaceView.Renderer {
 
     private val physics = CarPhysicsEngine()
@@ -92,10 +110,6 @@ class RacingGLRenderer(
     val customWorldRef = AtomicReference(CustomWorldData())
     val builderPreviewRef = AtomicReference(BuilderPreviewData())
     val selectedBuildingRef = AtomicReference<CustomBuilding?>(null)
-    val selectedGlbPlacementRef = AtomicReference<CustomGlbPlacement?>(null)
-
-    @Volatile
-    var glbModelProvider: ((String) -> ParsedGlbModel?)? = null
 
     @Volatile
     var isWorldBuilderActive: Boolean = false
@@ -149,15 +163,6 @@ class RacingGLRenderer(
     private var snapLookY = 0.8f
     private var snapLookZ = -18f
     private var snapFov = 56f
-
-    // Runtime user-imported GLB GPU model cache (owned on GL thread)
-    private val runtimeGlbModels = HashMap<String, RuntimeGlbGpuModel>()
-    private val failedGlbIds = HashSet<String>()
-    private val pendingReleaseGlbIds = ConcurrentLinkedQueue<String>()
-
-    fun releaseCachedGlbModel(modelId: String) {
-        pendingReleaseGlbIds.add(modelId)
-    }
 
     fun requestReset() {
         pendingReset = true
@@ -286,8 +291,12 @@ class RacingGLRenderer(
         val dirY = min(-0.045f, dy / dLen)
         val dirZ = dz / dLen
 
-        val t = (-cy / dirY).coerceIn(1f, 3500f)
-        return Vec2((cx + dirX * t).coerceIn(-5000f, 5000f), (cz + dirZ * t).coerceIn(-5000f, 5000f))
+        return if (worldModeRef.get() == WorldMode.CUSTOM_WORLD) {
+            customWorldRef.get().terrain.rayIntersectXZ(cx, cy, cz, dirX, dirY, dirZ)
+        } else {
+            val t = (-cy / dirY).coerceIn(1f, 3500f)
+            Vec2((cx + dirX * t).coerceIn(-5000f, 5000f), (cz + dirZ * t).coerceIn(-5000f, 5000f))
+        }
     }
 
     // Shaders & cached GL locations
@@ -301,10 +310,29 @@ class RacingGLRenderer(
     private var planeUFogDensity = -1; private var planeUShadowMode = -1; private var planeUShadowTexel = -1
     private var planeUShadowMap = -1; private var planeUDynLight = -1; private var planeUCarPos = -1
     private var planeUCarFwd = -1; private var planeUCarRight = -1; private var planeUBrakeGlow = -1
+    private var planeUCarRearZ = -1; private var planeUCarTailX = -1
     private var planeUPatrolColor = -1; private var planeUWorldStyle = -1; private var planeUZenith = -1
     private var planeURoadReflection = -1; private var planeUSurfaceDetail = -1
     private var planeUVolumetricAtmo = -1; private var planeURealisticPbr = -1
+    private var planeURainIntensity = -1; private var planeUTime = -1
+    private var planeUConditionMode = -1; private var planeULightningBoost = -1
+    private var planeUTerrainClip = -1
     private var planeAPos = -1
+
+    private lateinit var terrainShader: ShaderProgram
+    private var terUMvp = -1; private var terUModel = -1; private var terULightVp = -1
+    private var terUCamPos = -1; private var terUFog = -1; private var terUGroundTint = -1
+    private var terUSunDir = -1; private var terUSunColor = -1; private var terUSunIntensity = -1
+    private var terUFogDensity = -1; private var terUShadowMode = -1; private var terUShadowTexel = -1
+    private var terUShadowMap = -1; private var terUDynLight = -1; private var terUCarPos = -1
+    private var terUCarFwd = -1; private var terUCarRight = -1; private var terUBrakeGlow = -1
+    private var terUCarRearZ = -1; private var terUCarTailX = -1
+    private var terUPatrolColor = -1; private var terUWorldStyle = -1; private var terUZenith = -1
+    private var terURoadReflection = -1; private var terUSurfaceDetail = -1
+    private var terUVolumetricAtmo = -1; private var terURealisticPbr = -1
+    private var terURainIntensity = -1; private var terUTime = -1
+    private var terUConditionMode = -1; private var terULightningBoost = -1
+    private var terAPos = -1; private var terANormal = -1; private var terAUV = -1
 
     private lateinit var carShader: ShaderProgram
     private var carUMvp = -1; private var carUModel = -1; private var carULightVp = -1
@@ -316,6 +344,7 @@ class RacingGLRenderer(
     private var carUShadowMode = -1; private var carUShadowTexel = -1; private var carUShadowMap = -1
     private var carUDynLight = -1; private var carUCarPos = -1; private var carUCarFwd = -1
     private var carUZenith = -1; private var carURealisticPbr = -1; private var carUVolumetricAtmo = -1
+    private var carURainIntensity = -1; private var carULightningBoost = -1
     private var carAPos = -1; private var carANormal = -1
 
     private lateinit var f50Shader: ShaderProgram
@@ -330,17 +359,28 @@ class RacingGLRenderer(
     private var f50UDynLight = -1; private var f50UPatrolColor = -1
     private var f50UIsRoadSurface = -1; private var f50URoadReflection = -1; private var f50UZenith = -1
     private var f50UCarPos = -1; private var f50UCarFwd = -1; private var f50UCarRight = -1; private var f50UBrakeGlow = -1
+    private var f50UCarRearZ = -1; private var f50UCarTailX = -1; private var f50UBrakeMinZ = -1; private var f50UBrakeEmissive = -1
     private var f50URealisticPbr = -1; private var f50UVolumetricAtmo = -1; private var f50USurfaceDetail = -1
+    private var f50UIsCarBody = -1; private var f50URainIntensity = -1; private var f50UTime = -1
+    private var f50UConditionMode = -1; private var f50ULightningBoost = -1
+    private var f50UIsBuilding = -1; private var f50UBuildingNightGlow = -1; private var f50UBuildingSeed = -1
     private var f50APos = -1; private var f50ANormal = -1; private var f50AUV = -1
 
     private lateinit var skyShader: ShaderProgram
     private var skyUMvp = -1; private var skyUSunDir = -1; private var skyUHorizon = -1
     private var skyUMid = -1; private var skyUZenith = -1; private var skyUSunColor = -1
     private var skyUCloudColor = -1; private var skyUSunIntensity = -1; private var skyUCloudDensity = -1
-    private var skyUTime = -1; private var skyAPos = -1
+    private var skyUTime = -1; private var skyUOvercast = -1; private var skyULightningBoost = -1; private var skyAPos = -1
 
     private lateinit var fxShader: ShaderProgram
     private var fxUMvp = -1; private var fxAPos = -1; private var fxAColor = -1
+
+    private lateinit var rainShader: ShaderProgram
+    private var rainUMvp = -1; private var rainAPos = -1; private var rainAColor = -1
+
+    private lateinit var smokeShader: ShaderProgram
+    private var smokeUMvp = -1; private var smokeUSunColor = -1; private var smokeUAmbSky = -1; private var smokeUFogColor = -1
+    private var smokeAPos = -1; private var smokeAColor = -1; private var smokeAShape = -1
 
     private lateinit var bloomExtractShader: ShaderProgram
     private var beUSceneTex = -1; private var beUTexelSize = -1; private var beAPos = -1; private var beAUV = -1
@@ -387,6 +427,8 @@ class RacingGLRenderer(
     private lateinit var rrWheelBatches: List<FerrariGpuBatch>
     private lateinit var flCaliperBatches: List<FerrariGpuBatch>
     private lateinit var frCaliperBatches: List<FerrariGpuBatch>
+    private var carTailRunVbo: StaticMeshVbo? = null
+    private var carTailBrakeVbo: StaticMeshVbo? = null
 
     // Static obstacle GPU VBOs
     private lateinit var coneBaseVbo: StaticMeshVbo
@@ -396,7 +438,7 @@ class RacingGLRenderer(
     private lateinit var barrelStripeVbo: StaticMeshVbo
     private lateinit var rampVbo: StaticMeshVbo
     private lateinit var barrierVbo: StaticMeshVbo
-    private lateinit var unitBuildingVbo: StaticMeshVbo
+    private val buildingShapeVbos = HashMap<BuildingShape, StaticMeshVbo>()
     private val weaponMeshes = HashMap<WeaponType, WeaponGpuVbos>()
 
     // Pre-allocated matrices for handheld weapon attachment
@@ -409,9 +451,18 @@ class RacingGLRenderer(
     private val customRoadVertCounts = HashMap<RoadType, Int>()
     private var customPlazaVboId = 0
     private var customPlazaVertCount = 0
+    private var customMudPlazaVboId = 0
+    private var customMudPlazaVertCount = 0
     private var customArmVboId = 0
     private var customArmVertCount = 0
+    private var customBridgeVboId = 0
+    private var customBridgeVertCount = 0
+    private var customTerrainVboId = 0
+    private var customTerrainIboId = 0
+    private var customTerrainIndexCount = 0
     private var uploadedWorldVersion = -1
+    private var sortedBuildingsWorldVersion = -1
+    private var cachedSortedBuildings: List<CustomBuilding> = emptyList()
 
     // Static environment & post quad GPU VBOs
     private var planeVboId = 0
@@ -421,11 +472,15 @@ class RacingGLRenderer(
     private var quadVboId = 0
     private var skidVboId = 0
     private var smokeVboId = 0
+    private var rainVboId = 0
 
     private lateinit var skidBuffer: FloatBuffer
     private lateinit var smokeBuffer: FloatBuffer
+    private lateinit var rainBuffer: FloatBuffer
     private val maxSkidVerts = 320 * 6
     private val maxSmokeVerts = 240 * 6
+    private val rainDropCount = 260
+    private val maxRainVerts = (rainDropCount + 60) * 6
 
     // Offscreen FBOs (Shadow Map, Scene Render Target, Quarter-Res Bloom Ping-Pong)
     private var surfaceWidth = 0
@@ -484,7 +539,10 @@ class RacingGLRenderer(
     private var smoothBlurSweepX = 0f
     private var smoothBlurSweepY = 0f
 
-    // Per-frame lighting & atmosphere vectors
+    // Per-frame lighting, weather & atmosphere vectors
+    private var effectiveSunIntensity = 1.35f
+    private var lightningNextTimer = 2.4f
+    private var lightningBoost = 0f
     private val sunDir = floatArrayOf(0.55f, 0.28f, -0.78f)
     private val horizonColor = floatArrayOf(0.98f, 0.50f, 0.22f)
     private val midColor = floatArrayOf(0.58f, 0.30f, 0.36f)
@@ -512,6 +570,8 @@ class RacingGLRenderer(
         trevorAnimator = TrevorAnimator(trevorModel)
         trevorAnimator.reset()
 
+        carTailRunVbo = null
+        carTailBrakeVbo = null
         loadCarModel(tuningRef.get().carPreset)
 
         coneBaseVbo = uploadStaticMesh(ObstacleMeshFactory.buildConeBaseMesh())
@@ -521,7 +581,10 @@ class RacingGLRenderer(
         barrelStripeVbo = uploadStaticMesh(ObstacleMeshFactory.buildBarrelStripeMesh())
         rampVbo = uploadStaticMesh(ObstacleMeshFactory.buildUnitRampMesh())
         barrierVbo = uploadStaticMesh(ObstacleMeshFactory.buildUnitBarrierMesh())
-        unitBuildingVbo = uploadTexturedStaticMesh(WorldMeshBuilder.buildTexturedUnitBuildingMesh())
+        buildingShapeVbos.clear()
+        for ((shape, verts) in WorldMeshBuilder.buildBuildingShapeMeshes()) {
+            buildingShapeVbos[shape] = uploadTexturedStaticMesh(verts)
+        }
         weaponMeshes.clear()
         weaponMeshes[WeaponType.PISTOL] = uploadWeaponGroup(WeaponMeshFactory.buildPistol())
         weaponMeshes[WeaponType.ASSAULT_RIFLE] = uploadWeaponGroup(WeaponMeshFactory.buildAssaultRifle())
@@ -530,11 +593,11 @@ class RacingGLRenderer(
         worldTextures = WorldTextureFactory.createAll()
         customRoadVbos.clear(); customRoadVertCounts.clear()
         customPlazaVboId = 0; customPlazaVertCount = 0
+        customMudPlazaVboId = 0; customMudPlazaVertCount = 0
         customArmVboId = 0; customArmVertCount = 0
+        customBridgeVboId = 0; customBridgeVertCount = 0
+        customTerrainVboId = 0; customTerrainIboId = 0; customTerrainIndexCount = 0
         uploadedWorldVersion = -1
-        runtimeGlbModels.clear()
-        failedGlbIds.clear()
-        pendingReleaseGlbIds.clear()
 
         planeVboId = uploadFloatArrayVbo(buildPlaneVerts())
         skyVboId = uploadFloatArrayVbo(buildSkyBoxVerts())
@@ -544,9 +607,11 @@ class RacingGLRenderer(
         shadowAoVboId = uploadFloatArrayVbo(shadowData)
 
         skidBuffer = ByteBuffer.allocateDirect(maxSkidVerts * 7 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-        smokeBuffer = ByteBuffer.allocateDirect(maxSmokeVerts * 7 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        smokeBuffer = ByteBuffer.allocateDirect(maxSmokeVerts * 11 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        rainBuffer = ByteBuffer.allocateDirect(maxRainVerts * 7 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         skidVboId = createDynamicVbo(maxSkidVerts * 7 * 4)
-        smokeVboId = createDynamicVbo(maxSmokeVerts * 7 * 4)
+        smokeVboId = createDynamicVbo(maxSmokeVerts * 11 * 4)
+        rainVboId = createDynamicVbo(maxRainVerts * 7 * 4)
 
         // Reset FBO handles on EGL context recreation
         shadowFbo = 0; shadowTex = 0; shadowDepthRb = 0; activeShadowSize = 0; shadowFboReady = false
@@ -579,6 +644,8 @@ class RacingGLRenderer(
         planeUCarPos = planeShader.uniform("uCarPos")
         planeUCarFwd = planeShader.uniform("uCarFwd")
         planeUCarRight = planeShader.uniform("uCarRight")
+        planeUCarRearZ = planeShader.uniform("uCarRearZ")
+        planeUCarTailX = planeShader.uniform("uCarTailX")
         planeUBrakeGlow = planeShader.uniform("uBrakeGlow")
         planeUPatrolColor = planeShader.uniform("uPatrolColor")
         planeUWorldStyle = planeShader.uniform("uWorldStyle")
@@ -587,7 +654,48 @@ class RacingGLRenderer(
         planeUSurfaceDetail = planeShader.uniform("uSurfaceDetail")
         planeUVolumetricAtmo = planeShader.uniform("uVolumetricAtmo")
         planeURealisticPbr = planeShader.uniform("uRealisticPbr")
+        planeURainIntensity = planeShader.uniform("uRainIntensity")
+        planeUTime = planeShader.uniform("uTime")
+        planeUConditionMode = planeShader.uniform("uConditionMode")
+        planeULightningBoost = planeShader.uniform("uLightningBoost")
+        planeUTerrainClip = planeShader.uniform("uTerrainClip")
         planeAPos = planeShader.attr("aPos")
+
+        terrainShader = ShaderProgram(Shaders.TERRAIN_VERTEX, Shaders.TERRAIN_FRAGMENT)
+        terUMvp = terrainShader.uniform("uMVP")
+        terUModel = terrainShader.uniform("uModel")
+        terULightVp = terrainShader.uniform("uLightVP")
+        terUCamPos = terrainShader.uniform("uCamPos")
+        terUFog = terrainShader.uniform("uFogColor")
+        terUGroundTint = terrainShader.uniform("uGroundTint")
+        terUSunDir = terrainShader.uniform("uSunDir")
+        terUSunColor = terrainShader.uniform("uSunColor")
+        terUSunIntensity = terrainShader.uniform("uSunIntensity")
+        terUFogDensity = terrainShader.uniform("uFogDensity")
+        terUShadowMode = terrainShader.uniform("uShadowMode")
+        terUShadowTexel = terrainShader.uniform("uShadowTexel")
+        terUShadowMap = terrainShader.uniform("uShadowMap")
+        terUDynLight = terrainShader.uniform("uDynLightEnabled")
+        terUCarPos = terrainShader.uniform("uCarPos")
+        terUCarFwd = terrainShader.uniform("uCarFwd")
+        terUCarRight = terrainShader.uniform("uCarRight")
+        terUCarRearZ = terrainShader.uniform("uCarRearZ")
+        terUCarTailX = terrainShader.uniform("uCarTailX")
+        terUBrakeGlow = terrainShader.uniform("uBrakeGlow")
+        terUPatrolColor = terrainShader.uniform("uPatrolColor")
+        terUWorldStyle = terrainShader.uniform("uWorldStyle")
+        terUZenith = terrainShader.uniform("uZenithColor")
+        terURoadReflection = terrainShader.uniform("uRoadReflection")
+        terUSurfaceDetail = terrainShader.uniform("uSurfaceDetail")
+        terUVolumetricAtmo = terrainShader.uniform("uVolumetricAtmo")
+        terURealisticPbr = terrainShader.uniform("uRealisticPbr")
+        terURainIntensity = terrainShader.uniform("uRainIntensity")
+        terUTime = terrainShader.uniform("uTime")
+        terUConditionMode = terrainShader.uniform("uConditionMode")
+        terULightningBoost = terrainShader.uniform("uLightningBoost")
+        terAPos = terrainShader.attr("aPos")
+        terANormal = terrainShader.attr("aNormal")
+        terAUV = terrainShader.attr("aUV")
 
         carShader = ShaderProgram(Shaders.CAR_VERTEX, Shaders.CAR_FRAGMENT)
         carUMvp = carShader.uniform("uMVP")
@@ -614,6 +722,8 @@ class RacingGLRenderer(
         carUZenith = carShader.uniform("uZenithColor")
         carURealisticPbr = carShader.uniform("uRealisticPbr")
         carUVolumetricAtmo = carShader.uniform("uVolumetricAtmo")
+        carURainIntensity = carShader.uniform("uRainIntensity")
+        carULightningBoost = carShader.uniform("uLightningBoost")
         carAPos = carShader.attr("aPos")
         carANormal = carShader.attr("aNormal")
 
@@ -647,10 +757,22 @@ class RacingGLRenderer(
         f50UCarPos = f50Shader.uniform("uCarPos")
         f50UCarFwd = f50Shader.uniform("uCarFwd")
         f50UCarRight = f50Shader.uniform("uCarRight")
+        f50UCarRearZ = f50Shader.uniform("uCarRearZ")
+        f50UCarTailX = f50Shader.uniform("uCarTailX")
         f50UBrakeGlow = f50Shader.uniform("uBrakeGlow")
+        f50UBrakeMinZ = f50Shader.uniform("uBrakeMinZ")
+        f50UBrakeEmissive = f50Shader.uniform("uBrakeEmissive")
         f50URealisticPbr = f50Shader.uniform("uRealisticPbr")
         f50UVolumetricAtmo = f50Shader.uniform("uVolumetricAtmo")
         f50USurfaceDetail = f50Shader.uniform("uSurfaceDetail")
+        f50UIsCarBody = f50Shader.uniform("uIsCarBody")
+        f50URainIntensity = f50Shader.uniform("uRainIntensity")
+        f50UTime = f50Shader.uniform("uTime")
+        f50UConditionMode = f50Shader.uniform("uConditionMode")
+        f50ULightningBoost = f50Shader.uniform("uLightningBoost")
+        f50UIsBuilding = f50Shader.uniform("uIsBuilding")
+        f50UBuildingNightGlow = f50Shader.uniform("uBuildingNightGlow")
+        f50UBuildingSeed = f50Shader.uniform("uBuildingSeed")
         f50APos = f50Shader.attr("aPos")
         f50ANormal = f50Shader.attr("aNormal")
         f50AUV = f50Shader.attr("aUV")
@@ -666,12 +788,28 @@ class RacingGLRenderer(
         skyUSunIntensity = skyShader.uniform("uSunIntensity")
         skyUCloudDensity = skyShader.uniform("uCloudDensity")
         skyUTime = skyShader.uniform("uTime")
+        skyUOvercast = skyShader.uniform("uOvercast")
+        skyULightningBoost = skyShader.uniform("uLightningBoost")
         skyAPos = skyShader.attr("aPos")
 
         fxShader = ShaderProgram(Shaders.FX_VERTEX, Shaders.FX_FRAGMENT)
         fxUMvp = fxShader.uniform("uMVP")
         fxAPos = fxShader.attr("aPos")
         fxAColor = fxShader.attr("aColor")
+
+        rainShader = ShaderProgram(Shaders.RAIN_VERTEX, Shaders.RAIN_FRAGMENT)
+        rainUMvp = rainShader.uniform("uMVP")
+        rainAPos = rainShader.attr("aPos")
+        rainAColor = rainShader.attr("aColor")
+
+        smokeShader = ShaderProgram(Shaders.SMOKE_VERTEX, Shaders.SMOKE_FRAGMENT)
+        smokeUMvp = smokeShader.uniform("uMVP")
+        smokeUSunColor = smokeShader.uniform("uSunColor")
+        smokeUAmbSky = smokeShader.uniform("uAmbientSky")
+        smokeUFogColor = smokeShader.uniform("uFogColor")
+        smokeAPos = smokeShader.attr("aPos")
+        smokeAColor = smokeShader.attr("aColor")
+        smokeAShape = smokeShader.attr("aShape")
 
         bloomExtractShader = ShaderProgram(Shaders.POST_VERTEX, Shaders.BLOOM_EXTRACT_FRAGMENT)
         beUSceneTex = bloomExtractShader.uniform("uSceneTex")
@@ -773,7 +911,6 @@ class RacingGLRenderer(
         val worldMode = worldModeRef.get()
         val customWorld = customWorldRef.get()
         val builderActive = isWorldBuilderActive
-        physics.glbModelLookup = glbModelProvider
         physics.setWorldState(worldMode, customWorld)
         if (worldMode == WorldMode.CUSTOM_WORLD && customWorld.version != uploadedWorldVersion) {
             rebuildCustomWorldVbos(customWorld)
@@ -869,12 +1006,39 @@ class RacingGLRenderer(
         }
 
         invertCameraY = settings.invertCameraY
+        val weather = settings.weather
+        physics.setWeatherState(weather)
+        if (weather.lightningEnabled && !builderActive) {
+            lightningNextTimer -= dt
+            if (lightningNextTimer <= 0f) {
+                lightningBoost = 1.0f
+                val pseudo = (sin(elapsedSec * 17.3f) * 0.5f + 0.5f) * 3.8f + 1.8f
+                lightningNextTimer = pseudo
+            }
+            lightningBoost = (lightningBoost - dt * 3.1f).coerceAtLeast(0f)
+        } else {
+            lightningBoost = 0f
+            lightningNextTimer = 2.2f
+        }
 
         if (builderActive) {
-            onAudioUpdate(950f, 0f, 0f)
+            onAudioUpdate(950f, 0f, 0f, 0f, false, false, 2, weather.roadWetness, 0f, 0f, false)
         } else if (currentPlayerMode == PlayerMode.DRIVING) {
             physics.step(dt, inputs, driveMode, tuning)
-            onAudioUpdate(physics.rpm, inputs.throttle, physics.rearSlipIntensity)
+            val spdKmh = sqrt(physics.vLong * physics.vLong + physics.vLat * physics.vLat) * 3.6f
+            onAudioUpdate(
+                physics.rpm,
+                inputs.throttle,
+                physics.rearSlipIntensity,
+                spdKmh,
+                physics.isBrakingLight,
+                physics.isAirborne,
+                physics.gearIndex,
+                weather.roadWetness,
+                physics.consumePendingCollisionImpact(),
+                physics.consumePendingLandingImpact(),
+                physics.consumePendingPropHit()
+            )
         } else {
             // Parked Ferrari coasts gently to rest; Trevor moves & fights freely on foot
             val parkBrake = if (abs(physics.vLong) > 0.2f) 0.55f else 0f
@@ -898,7 +1062,7 @@ class RacingGLRenderer(
                 speedScale = animRate,
                 equippedWeapon = characterPhysics.equippedWeapon
             )
-            onAudioUpdate(950f, 0f, 0f)
+            onAudioUpdate(950f, 0f, 0f, 0f, false, false, 2, weather.roadWetness, 0f, 0f, false)
         }
 
         updateCamera(dt, cameraMode, builderActive)
@@ -996,6 +1160,9 @@ class RacingGLRenderer(
         renderPlane(settings, shadowModeFloat, worldStyle)
 
         if (worldMode == WorldMode.CUSTOM_WORLD) {
+            if (customTerrainIndexCount > 0 && customTerrainVboId != 0 && customTerrainIboId != 0) {
+                renderCustomTerrain(settings, shadowModeFloat, worldStyle)
+            }
             renderCustomWorldRoads(settings, shadowModeFloat)
         }
 
@@ -1015,7 +1182,6 @@ class RacingGLRenderer(
 
         if (worldMode == WorldMode.CUSTOM_WORLD) {
             renderCustomBuildings(customWorld, settings, shadowModeFloat)
-            renderCustomGlbModels(customWorld, settings, shadowModeFloat)
         } else {
             renderObstacles(settings, shadowModeFloat)
         }
@@ -1035,11 +1201,16 @@ class RacingGLRenderer(
             renderBuilderPreviewOverlay()
             GLES20.glDepthMask(true)
             GLES20.glDisable(GLES20.GL_BLEND)
-        } else if (settings.effectsEnabled) {
+        } else if (settings.effectsEnabled || settings.weather.rainIntensity > 0.01f) {
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
             GLES20.glDepthMask(false)
-            renderSmokeParticles()
+            if (settings.effectsEnabled) {
+                renderSmokeParticles()
+            }
+            if (settings.weather.rainIntensity > 0.01f) {
+                renderRainAndSplashes(settings)
+            }
             GLES20.glDepthMask(true)
             GLES20.glDisable(GLES20.GL_BLEND)
         }
@@ -1063,6 +1234,14 @@ class RacingGLRenderer(
         }
     }
 
+    private fun conditionModeFloat(atmo: AtmospherePreset): Float = when (atmo) {
+        AtmospherePreset.DUSK -> 0f
+        AtmospherePreset.SUNSET -> 1f
+        AtmospherePreset.SUNRISE -> 2f
+        AtmospherePreset.DAYLIGHT -> 3f
+        AtmospherePreset.NIGHT -> 4f
+    }
+
     private fun updateAtmosphereUniforms(settings: GraphicsSettings) {
         val atmo = settings.atmosphere
         val elevDeg = settings.sunElevationDeg.coerceIn(3f, 85f)
@@ -1082,6 +1261,42 @@ class RacingGLRenderer(
         groundTint[0] = atmo.groundTintR; groundTint[1] = atmo.groundTintG; groundTint[2] = atmo.groundTintB
         ambSky[0] = atmo.ambientSkyR; ambSky[1] = atmo.ambientSkyG; ambSky[2] = atmo.ambientSkyB
         ambGnd[0] = atmo.ambientGndR; ambGnd[1] = atmo.ambientGndG; ambGnd[2] = atmo.ambientGndB
+
+        val overcast = settings.weather.stormOvercast.coerceIn(0f, 1f)
+        effectiveSunIntensity = atmo.sunIntensity * (1f - overcast * 0.54f)
+        if (overcast > 0.01f) {
+            val isNightAtmo = atmo == AtmospherePreset.NIGHT
+            val nightScale = if (isNightAtmo) 0.16f else 1.0f
+            val horR = 0.27f * nightScale; val horG = 0.32f * nightScale; val horB = 0.40f * nightScale
+            val midR = 0.21f * nightScale; val midG = 0.25f * nightScale; val midB = 0.33f * nightScale
+            horizonColor[0] += (horR - horizonColor[0]) * (overcast * 0.72f)
+            horizonColor[1] += (horG - horizonColor[1]) * (overcast * 0.72f)
+            horizonColor[2] += (horB - horizonColor[2]) * (overcast * 0.68f)
+
+            midColor[0] += (midR - midColor[0]) * (overcast * 0.74f)
+            midColor[1] += (midG - midColor[1]) * (overcast * 0.74f)
+            midColor[2] += (midB - midColor[2]) * (overcast * 0.70f)
+
+            zenithColor[0] += (0.095f * nightScale - zenithColor[0]) * (overcast * 0.74f)
+            zenithColor[1] += (0.125f * nightScale - zenithColor[1]) * (overcast * 0.74f)
+            zenithColor[2] += (0.195f * nightScale - zenithColor[2]) * (overcast * 0.72f)
+
+            cloudColor[0] += (0.34f * nightScale - cloudColor[0]) * (overcast * 0.78f)
+            cloudColor[1] += (0.38f * nightScale - cloudColor[1]) * (overcast * 0.78f)
+            cloudColor[2] += (0.46f * nightScale - cloudColor[2]) * (overcast * 0.76f)
+
+            sunColor[0] += (0.76f - sunColor[0]) * (overcast * 0.66f)
+            sunColor[1] += (0.82f - sunColor[1]) * (overcast * 0.66f)
+            sunColor[2] += (0.94f - sunColor[2]) * (overcast * 0.62f)
+
+            ambSky[0] += (0.31f * nightScale - ambSky[0]) * (overcast * 0.55f) + lightningBoost * 0.22f
+            ambSky[1] += (0.36f * nightScale - ambSky[1]) * (overcast * 0.55f) + lightningBoost * 0.26f
+            ambSky[2] += (0.46f * nightScale - ambSky[2]) * (overcast * 0.50f) + lightningBoost * 0.34f
+
+            ambGnd[0] = ambGnd[0] * (1f - overcast * 0.25f) + lightningBoost * 0.08f
+            ambGnd[1] = ambGnd[1] * (1f - overcast * 0.25f) + lightningBoost * 0.10f
+            ambGnd[2] = ambGnd[2] * (1f - overcast * 0.20f) + lightningBoost * 0.14f
+        }
 
         carFwdVec[0] = -sin(physics.yaw); carFwdVec[1] = 0f; carFwdVec[2] = -cos(physics.yaw)
         carRightVec[0] = cos(physics.yaw); carRightVec[1] = 0f; carRightVec[2] = -sin(physics.yaw)
@@ -1103,7 +1318,16 @@ class RacingGLRenderer(
         if (::ferrariModel.isInitialized) {
             ferrariModel.release()
         }
+        val oldTailRun = carTailRunVbo?.vboId ?: 0
+        val oldTailBrake = carTailBrakeVbo?.vboId ?: 0
+        if (oldTailRun != 0 || oldTailBrake != 0) {
+            val drop = intArrayOf(oldTailRun, oldTailBrake).filter { it != 0 }.toIntArray()
+            if (drop.isNotEmpty()) GLES20.glDeleteBuffers(drop.size, drop, 0)
+        }
         ferrariModel = FerrariAssetLoader.loadToGpu(context, preset)
+        val tailMeshes = CarTaillightFactory.buildForPreset(preset)
+        carTailRunVbo = if (tailMeshes.runningLights.vertexCount > 0) uploadStaticMesh(tailMeshes.runningLights) else null
+        carTailBrakeVbo = if (tailMeshes.brakeLights.vertexCount > 0) uploadStaticMesh(tailMeshes.brakeLights) else null
         loadedCarPreset = preset
         bodyOpaqueBatches = ferrariModel.batches.filter { it.groupId == FerrariF50Model.GROUP_BODY && !it.isGlass }
         bodyGlassBatches = ferrariModel.batches.filter { it.groupId == FerrariF50Model.GROUP_BODY && it.isGlass }
@@ -1157,9 +1381,10 @@ class RacingGLRenderer(
     }
 
     private fun effectiveRoadReflection(settings: GraphicsSettings): Float {
-        return if (settings.enhancedGraphicsEnabled && settings.roadReflectionsEnabled) {
+        val userRefl = if (settings.enhancedGraphicsEnabled && settings.roadReflectionsEnabled) {
             settings.roadReflectionStrength.coerceIn(0f, 1f)
         } else 0f
+        return max(userRefl, settings.weather.roadWetness * 0.94f).coerceIn(0f, 1f)
     }
 
     private fun updateMotionBlurKinematics(dt: Float, builderActive: Boolean) {
@@ -1326,8 +1551,8 @@ class RacingGLRenderer(
         customWorld: CustomWorldData,
         builderActive: Boolean
     ) {
-        // Keep shadow casting elevation >= 19 deg so low sunset shadows stretch dramatically without clipping
-        val shadowElevRad = Math.toRadians(max(settings.sunElevationDeg, 19f).coerceAtMost(84f).toDouble()).toFloat()
+        // Keep shadow casting elevation >= 15 deg so sunrise & sunset shadows stretch accurately without clipping
+        val shadowElevRad = Math.toRadians(max(settings.sunElevationDeg, 15f).coerceAtMost(84f).toDouble()).toFloat()
         val azimRad = Math.toRadians(settings.sunAzimuthDeg.toDouble()).toFloat()
         val sDirX = cos(shadowElevRad) * sin(azimRad)
         val sDirY = sin(shadowElevRad)
@@ -1343,15 +1568,20 @@ class RacingGLRenderer(
             currentPlayerMode == PlayerMode.ON_FOOT -> characterPhysics.z
             else -> physics.z
         }
+        val focusY = when {
+            builderActive -> cameraController.builderPivotY
+            worldMode == WorldMode.CUSTOM_WORLD -> customWorld.terrain.sampleHeight(focusX, focusZ)
+            else -> 0f
+        }
         val snapX = floor(focusX * 2f) * 0.5f
         val snapZ = floor(focusZ * 2f) * 0.5f
 
         val frustumHalf = if (builderActive) 64f else 36f
-        Matrix.orthoM(lightProjMatrix, 0, -frustumHalf, frustumHalf, -frustumHalf, frustumHalf, 2f, 165f)
+        Matrix.orthoM(lightProjMatrix, 0, -frustumHalf, frustumHalf, -frustumHalf, frustumHalf, 2f, 185f)
         Matrix.setLookAtM(
             lightViewMatrix, 0,
-            snapX + sDirX * 68f, sDirY * 68f, snapZ + sDirZ * 68f,
-            snapX, 0f, snapZ,
+            snapX + sDirX * 68f, focusY + sDirY * 68f, snapZ + sDirZ * 68f,
+            snapX, focusY, snapZ,
             0f, 1f, 0f
         )
         Matrix.multiplyMM(lightVpMatrix, 0, lightProjMatrix, 0, lightViewMatrix, 0)
@@ -1399,40 +1629,31 @@ class RacingGLRenderer(
 
         val shadowCullSq = if (builderActive) 95f * 95f else 48f * 48f
         if (worldMode == WorldMode.CUSTOM_WORLD) {
-            for (b in customWorld.buildings) {
-                val dx = b.x - snapX; val dz = b.z - snapZ
-                if (dx * dx + dz * dz > shadowCullSq) continue
+            if (customBridgeVertCount > 0 && customBridgeVboId != 0) {
                 Matrix.setIdentityM(modelMatrix, 0)
-                Matrix.translateM(modelMatrix, 0, b.x, 0f, b.z)
-                Matrix.rotateM(modelMatrix, 0, Math.toDegrees(b.yawRad.toDouble()).toFloat(), 0f, 1f, 0f)
-                Matrix.scaleM(modelMatrix, 0, b.width * 0.5f, b.height, b.length * 0.5f)
-                drawStaticVboShadow(barrierVbo)
-            }
-            for (m in customWorld.customModels) {
-                if (!m.solidCollision) continue // Full driveable terrain/map GLBs receive shadows from cars/buildings without self-shadow stalls
-                val dx = m.x - snapX; val dz = m.z - snapZ
-                val shadowExtent = max(m.effectiveWidth, m.effectiveLength) * 0.5f + (if (builderActive) 95f else 48f)
-                if (dx * dx + dz * dz > shadowExtent * shadowExtent) continue
-                val gpu = getOrLoadGpuGlb(m.modelId) ?: continue
-                Matrix.setIdentityM(modelMatrix, 0)
-                Matrix.translateM(modelMatrix, 0, m.x, m.offsetY, m.z)
-                Matrix.rotateM(modelMatrix, 0, Math.toDegrees(m.yawRad.toDouble()).toFloat(), 0f, 1f, 0f)
-                Matrix.scaleM(modelMatrix, 0, m.scale, m.scale, m.scale)
                 Matrix.multiplyMM(lightMvpMatrix, 0, lightVpMatrix, 0, modelMatrix, 0)
                 GLES20.glUniformMatrix4fv(shadowULightMvp, 1, false, lightMvpMatrix, 0)
-                for (batch in gpu.batches) {
-                    if (batch.isTransparent) continue
-                    GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, batch.vboId)
-                    GLES20.glVertexAttribPointer(shadowAPos, 3, GLES20.GL_FLOAT, false, 32, 0)
-                    if (batch.iboId != 0) {
-                        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, batch.iboId)
-                        GLES20.glDrawElements(GLES20.GL_TRIANGLES, batch.indexCount, GLES20.GL_UNSIGNED_SHORT, 0)
-                    } else {
-                        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
-                        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, batch.vertexCount)
-                    }
-                }
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, customBridgeVboId)
+                GLES20.glVertexAttribPointer(shadowAPos, 3, GLES20.GL_FLOAT, false, 32, 0)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, customBridgeVertCount)
             }
+            for (b in customWorld.buildings) {
+                val dx = b.x - snapX; val dz = b.z - snapZ
+                val maxHalf = max(b.width, b.length) * 0.5f + (if (builderActive) 95f else 48f)
+                if (dx * dx + dz * dz > maxHalf * maxHalf) continue
+                val shapeVbo = buildingShapeVbos[b.shape] ?: buildingShapeVbos[BuildingShape.MODERN_FLAT] ?: continue
+                val by = customWorld.terrain.sampleHeight(b.x, b.z)
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, b.x, by, b.z)
+                Matrix.rotateM(modelMatrix, 0, Math.toDegrees(b.yawRad.toDouble()).toFloat(), 0f, 1f, 0f)
+                Matrix.scaleM(modelMatrix, 0, b.width * 0.5f, b.height, b.length * 0.5f)
+                Matrix.multiplyMM(lightMvpMatrix, 0, lightVpMatrix, 0, modelMatrix, 0)
+                GLES20.glUniformMatrix4fv(shadowULightMvp, 1, false, lightMvpMatrix, 0)
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, shapeVbo.vboId)
+                GLES20.glVertexAttribPointer(shadowAPos, 3, GLES20.GL_FLOAT, false, 32, 0)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, shapeVbo.vertexCount)
+            }
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         } else {
             for (ramp in physics.world.ramps) {
                 val dx = ramp.x - snapX; val dz = ramp.z - snapZ
@@ -1703,6 +1924,7 @@ class RacingGLRenderer(
                 resetNow = pendingBuilderReset; pendingBuilderReset = false
                 focusTarget = pendingBuilderFocus; pendingBuilderFocus = null
             }
+            val activeTerrain = if (worldModeRef.get() == WorldMode.CUSTOM_WORLD) customWorldRef.get().terrain else TerrainField.FLAT
             if (focusTarget != null) {
                 cameraController.focusBuilderAt(focusTarget!!.first, focusTarget!!.second)
             }
@@ -1710,14 +1932,15 @@ class RacingGLRenderer(
                 cameraController.panBuilderByScreenDelta(panX, panY)
             }
             if (stepFwd != 0f || stepRight != 0f) {
-                cameraController.stepBuilderRelative(stepFwd, stepRight)
+                cameraController.stepBuilderRelative(stepFwd, stepRight, activeTerrain)
             }
             cameraController.stepBuilder(
                 rawDt = dt,
                 orbitDragX = orbitX,
                 orbitDragY = orbitY,
                 zoomFactor = zoomFactor,
-                snapNow = resetNow
+                snapNow = resetNow,
+                terrain = activeTerrain
             )
             synchronized(camLock) {
                 snapCamX = cameraController.camX
@@ -1782,9 +2005,11 @@ class RacingGLRenderer(
         GLES20.glUniform3fv(skyUZenith, 1, zenithColor, 0)
         GLES20.glUniform3fv(skyUSunColor, 1, sunColor, 0)
         GLES20.glUniform3fv(skyUCloudColor, 1, cloudColor, 0)
-        GLES20.glUniform1f(skyUSunIntensity, atmo.sunIntensity)
+        GLES20.glUniform1f(skyUSunIntensity, effectiveSunIntensity)
         GLES20.glUniform1f(skyUCloudDensity, atmo.cloudDensity)
         GLES20.glUniform1f(skyUTime, elapsedSec)
+        GLES20.glUniform1f(skyUOvercast, settings.weather.stormOvercast)
+        GLES20.glUniform1f(skyULightningBoost, lightningBoost)
 
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, skyVboId)
         GLES20.glEnableVertexAttribArray(skyAPos)
@@ -1824,7 +2049,7 @@ class RacingGLRenderer(
         GLES20.glUniform3fv(planeUGroundTint, 1, groundTint, 0)
         GLES20.glUniform3fv(planeUSunDir, 1, sunDir, 0)
         GLES20.glUniform3fv(planeUSunColor, 1, sunColor, 0)
-        GLES20.glUniform1f(planeUSunIntensity, settings.atmosphere.sunIntensity)
+        GLES20.glUniform1f(planeUSunIntensity, effectiveSunIntensity)
         GLES20.glUniform1f(planeUFogDensity, settings.fogDensity)
         GLES20.glUniform1f(planeUShadowMode, shadowModeFloat)
         GLES20.glUniform1f(planeUShadowTexel, if (activeShadowSize > 0) 1f / activeShadowSize else 1f / 1024f)
@@ -1833,10 +2058,12 @@ class RacingGLRenderer(
         GLES20.glUniform3f(planeUCarPos, physics.x, physics.y, physics.z)
         GLES20.glUniform3fv(planeUCarFwd, 1, carFwdVec, 0)
         GLES20.glUniform3fv(planeUCarRight, 1, carRightVec, 0)
+        GLES20.glUniform1f(planeUCarRearZ, if (::ferrariModel.isInitialized) ferrariModel.rearBumperZ else 2.20f)
+        GLES20.glUniform1f(planeUCarTailX, if (::ferrariModel.isInitialized) ferrariModel.tailSpanX else 0.62f)
         val brakeGlow = when {
             physics.isBrakingLight -> 1.0f
-            physics.isReverseLight -> 0.35f
-            else -> 0.16f
+            physics.isReverseLight -> 0.42f
+            else -> 0.22f
         }
         GLES20.glUniform1f(planeUBrakeGlow, brakeGlow)
         GLES20.glUniform3fv(planeUPatrolColor, 1, patrolColor, 0)
@@ -1847,6 +2074,14 @@ class RacingGLRenderer(
         GLES20.glUniform1f(planeUSurfaceDetail, if (enh && settings.surfaceDetailEnabled) 1f else 0f)
         GLES20.glUniform1f(planeUVolumetricAtmo, if (enh && settings.volumetricAtmosphereEnabled) 1f else 0f)
         GLES20.glUniform1f(planeURealisticPbr, if (enh && settings.realisticLightingEnabled) 1f else 0f)
+        GLES20.glUniform1f(planeURainIntensity, if (isWorldBuilderActive) 0f else settings.weather.rainIntensity)
+        GLES20.glUniform1f(planeUTime, elapsedSec)
+        GLES20.glUniform1f(planeUConditionMode, conditionModeFloat(settings.atmosphere))
+        GLES20.glUniform1f(planeULightningBoost, lightningBoost)
+        val clipTerrain = worldModeRef.get() == WorldMode.CUSTOM_WORLD &&
+            !customWorldRef.get().terrain.isFlat &&
+            customTerrainIndexCount > 0
+        GLES20.glUniform1f(planeUTerrainClip, if (clipTerrain) 1f else 0f)
 
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, planeVboId)
         GLES20.glEnableVertexAttribArray(planeAPos)
@@ -1856,7 +2091,69 @@ class RacingGLRenderer(
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
 
+    private fun renderCustomTerrain(settings: GraphicsSettings, shadowModeFloat: Float, worldStyle: Float) {
+        terrainShader.use()
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+
+        GLES20.glUniformMatrix4fv(terUMvp, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(terUModel, 1, false, modelMatrix, 0)
+        GLES20.glUniformMatrix4fv(terULightVp, 1, false, lightVpMatrix, 0)
+        GLES20.glUniform3f(terUCamPos, camX, camY, camZ)
+        GLES20.glUniform3fv(terUFog, 1, horizonColor, 0)
+        GLES20.glUniform3fv(terUGroundTint, 1, groundTint, 0)
+        GLES20.glUniform3fv(terUSunDir, 1, sunDir, 0)
+        GLES20.glUniform3fv(terUSunColor, 1, sunColor, 0)
+        GLES20.glUniform1f(terUSunIntensity, effectiveSunIntensity)
+        GLES20.glUniform1f(terUFogDensity, settings.fogDensity)
+        GLES20.glUniform1f(terUShadowMode, shadowModeFloat)
+        GLES20.glUniform1f(terUShadowTexel, if (activeShadowSize > 0) 1f / activeShadowSize else 1f / 1024f)
+        GLES20.glUniform1i(terUShadowMap, 1)
+        GLES20.glUniform1f(terUDynLight, if (settings.dynamicLightingEnabled) 1f else 0f)
+        GLES20.glUniform3f(terUCarPos, physics.x, physics.y, physics.z)
+        GLES20.glUniform3fv(terUCarFwd, 1, carFwdVec, 0)
+        GLES20.glUniform3fv(terUCarRight, 1, carRightVec, 0)
+        GLES20.glUniform1f(terUCarRearZ, if (::ferrariModel.isInitialized) ferrariModel.rearBumperZ else 2.20f)
+        GLES20.glUniform1f(terUCarTailX, if (::ferrariModel.isInitialized) ferrariModel.tailSpanX else 0.62f)
+        val brakeGlow = when {
+            physics.isBrakingLight -> 1.0f
+            physics.isReverseLight -> 0.42f
+            else -> 0.22f
+        }
+        GLES20.glUniform1f(terUBrakeGlow, brakeGlow)
+        GLES20.glUniform3fv(terUPatrolColor, 1, patrolColor, 0)
+        GLES20.glUniform1f(terUWorldStyle, worldStyle)
+        GLES20.glUniform3fv(terUZenith, 1, zenithColor, 0)
+        GLES20.glUniform1f(terURoadReflection, effectiveRoadReflection(settings))
+        val enh = settings.enhancedGraphicsEnabled
+        GLES20.glUniform1f(terUSurfaceDetail, if (enh && settings.surfaceDetailEnabled) 1f else 0f)
+        GLES20.glUniform1f(terUVolumetricAtmo, if (enh && settings.volumetricAtmosphereEnabled) 1f else 0f)
+        GLES20.glUniform1f(terURealisticPbr, if (enh && settings.realisticLightingEnabled) 1f else 0f)
+        GLES20.glUniform1f(terURainIntensity, if (isWorldBuilderActive) 0f else settings.weather.rainIntensity)
+        GLES20.glUniform1f(terUTime, elapsedSec)
+        GLES20.glUniform1f(terUConditionMode, conditionModeFloat(settings.atmosphere))
+        GLES20.glUniform1f(terULightningBoost, lightningBoost)
+
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, customTerrainVboId)
+        GLES20.glEnableVertexAttribArray(terAPos)
+        GLES20.glVertexAttribPointer(terAPos, 3, GLES20.GL_FLOAT, false, 32, 0)
+        GLES20.glEnableVertexAttribArray(terANormal)
+        GLES20.glVertexAttribPointer(terANormal, 3, GLES20.GL_FLOAT, false, 32, 12)
+        GLES20.glEnableVertexAttribArray(terAUV)
+        GLES20.glVertexAttribPointer(terAUV, 2, GLES20.GL_FLOAT, false, 32, 24)
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, customTerrainIboId)
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, customTerrainIndexCount, GLES20.GL_UNSIGNED_SHORT, 0)
+
+        GLES20.glDisableVertexAttribArray(terAPos)
+        GLES20.glDisableVertexAttribArray(terANormal)
+        GLES20.glDisableVertexAttribArray(terAUV)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+    }
+
     private fun rebuildCustomWorldVbos(data: CustomWorldData) {
+        cachedSortedBuildings = data.buildings.sortedBy { it.shape }
+        sortedBuildingsWorldVersion = data.version
         val meshes = WorldMeshBuilder.buildWorldMeshes(data)
         for (type in RoadType.entries) {
             val verts = meshes.roadVertsByType[type] ?: FloatArray(0)
@@ -1866,8 +2163,40 @@ class RacingGLRenderer(
         }
         customPlazaVboId = replaceDynamicTexturedVbo(customPlazaVboId, meshes.junctionPlazaVerts)
         customPlazaVertCount = meshes.junctionPlazaVerts.size / 8
+        customMudPlazaVboId = replaceDynamicTexturedVbo(customMudPlazaVboId, meshes.mudJunctionPlazaVerts)
+        customMudPlazaVertCount = meshes.mudJunctionPlazaVerts.size / 8
         customArmVboId = replaceDynamicTexturedVbo(customArmVboId, meshes.junctionArmVerts)
         customArmVertCount = meshes.junctionArmVerts.size / 8
+        customBridgeVboId = replaceDynamicTexturedVbo(customBridgeVboId, meshes.bridgeStructureVerts)
+        customBridgeVertCount = meshes.bridgeStructureVerts.size / 8
+
+        val terVerts = meshes.terrainMesh.vertices
+        val terIndices = meshes.terrainMesh.indices
+        if (terVerts.isNotEmpty() && terIndices.isNotEmpty()) {
+            customTerrainVboId = replaceDynamicTexturedVbo(customTerrainVboId, terVerts)
+            customTerrainIboId = replaceDynamicShortIbo(customTerrainIboId, terIndices)
+            customTerrainIndexCount = terIndices.size
+        } else {
+            customTerrainIndexCount = 0
+        }
+    }
+
+    private fun replaceDynamicShortIbo(existingId: Int, data: ShortArray): Int {
+        if (data.isEmpty()) return existingId
+        var id = existingId
+        if (id == 0) {
+            val ids = IntArray(1)
+            GLES20.glGenBuffers(1, ids, 0)
+            id = ids[0]
+        }
+        val buf = ByteBuffer.allocateDirect(data.size * 2).order(ByteOrder.nativeOrder()).asShortBuffer().apply {
+            put(data)
+            position(0)
+        }
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, id)
+        GLES20.glBufferData(GLES20.GL_ELEMENT_ARRAY_BUFFER, data.size * 2, buf, GLES20.GL_DYNAMIC_DRAW)
+        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+        return id
     }
 
     private fun replaceDynamicTexturedVbo(existingId: Int, data: FloatArray): Int {
@@ -1890,7 +2219,9 @@ class RacingGLRenderer(
 
     private fun renderCustomWorldRoads(settings: GraphicsSettings, shadowModeFloat: Float) {
         val hasRoads = customRoadVertCounts.values.any { it > 0 }
-        if (!hasRoads && customPlazaVertCount == 0 && customArmVertCount == 0) return
+        if (!hasRoads && customPlazaVertCount == 0 && customMudPlazaVertCount == 0 &&
+            customArmVertCount == 0 && customBridgeVertCount == 0
+        ) return
 
         setupF50WorldTexturedUniforms(settings, shadowModeFloat)
         Matrix.setIdentityM(modelMatrix, 0)
@@ -1913,8 +2244,8 @@ class RacingGLRenderer(
         GLES20.glUniform3fv(f50UCarRight, 1, carRightVec, 0)
         val roadBrakeGlow = when {
             physics.isBrakingLight -> 1.0f
-            physics.isReverseLight -> 0.35f
-            else -> 0.16f
+            physics.isReverseLight -> 0.42f
+            else -> 0.22f
         }
         GLES20.glUniform1f(f50UBrakeGlow, roadBrakeGlow)
 
@@ -1930,12 +2261,23 @@ class RacingGLRenderer(
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, worldTextures.junctionPlazaTexId)
             drawTexturedBuffer(customPlazaVboId, customPlazaVertCount)
         }
+        if (customMudPlazaVertCount > 0 && customMudPlazaVboId != 0) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, worldTextures.mudJunctionPlazaTexId)
+            drawTexturedBuffer(customMudPlazaVboId, customMudPlazaVertCount)
+        }
         if (customArmVertCount > 0 && customArmVboId != 0) {
             GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL)
             GLES20.glPolygonOffset(-2.0f, -3.0f)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, worldTextures.junctionArmTexId)
             drawTexturedBuffer(customArmVboId, customArmVertCount)
             GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
+        }
+        if (customBridgeVertCount > 0 && customBridgeVboId != 0) {
+            GLES20.glUniform4f(f50UBaseColor, 0.76f, 0.78f, 0.82f, 1f)
+            GLES20.glUniform2f(f50UUvScale, 0.22f, 0.22f)
+            GLES20.glUniform1f(f50UIsRoadSurface, 0f)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, worldTextures.buildingTexId)
+            drawTexturedBuffer(customBridgeVboId, customBridgeVertCount)
         }
 
         cleanupF50WorldTexturedState()
@@ -1944,94 +2286,161 @@ class RacingGLRenderer(
     private fun renderBuilderPreviewOverlay() {
         var vertCount = 0
         skidBuffer.position(0)
+        val cw = customWorldRef.get()
+        val terrain = cw.terrain
 
         fun pushUpwardPreviewQuad(
-            x0: Float, z0: Float, x1: Float, z1: Float,
-            x2: Float, z2: Float, x3: Float, z3: Float,
-            y: Float, r: Float, g: Float, b: Float, a: Float
+            x0: Float, y0: Float, z0: Float,
+            x1: Float, y1: Float, z1: Float,
+            x2: Float, y2: Float, z2: Float,
+            x3: Float, y3: Float, z3: Float,
+            r: Float, g: Float, b: Float, a: Float
         ) {
             if (vertCount + 6 > maxSkidVerts) return
             val e1x = x1 - x0; val e1z = z1 - z0
             val e2x = x2 - x0; val e2z = z2 - z0
             val crossY = e1z * e2x - e1x * e2z
             if (crossY >= 0f) {
-                pushFxVert(skidBuffer, x0, y, z0, r, g, b, a)
-                pushFxVert(skidBuffer, x1, y, z1, r, g, b, a)
-                pushFxVert(skidBuffer, x2, y, z2, r, g, b, a)
-                pushFxVert(skidBuffer, x0, y, z0, r, g, b, a)
-                pushFxVert(skidBuffer, x2, y, z2, r, g, b, a)
-                pushFxVert(skidBuffer, x3, y, z3, r, g, b, a)
+                pushFxVert(skidBuffer, x0, y0, z0, r, g, b, a)
+                pushFxVert(skidBuffer, x1, y1, z1, r, g, b, a)
+                pushFxVert(skidBuffer, x2, y2, z2, r, g, b, a)
+                pushFxVert(skidBuffer, x0, y0, z0, r, g, b, a)
+                pushFxVert(skidBuffer, x2, y2, z2, r, g, b, a)
+                pushFxVert(skidBuffer, x3, y3, z3, r, g, b, a)
             } else {
-                pushFxVert(skidBuffer, x0, y, z0, r, g, b, a)
-                pushFxVert(skidBuffer, x2, y, z2, r, g, b, a)
-                pushFxVert(skidBuffer, x1, y, z1, r, g, b, a)
-                pushFxVert(skidBuffer, x0, y, z0, r, g, b, a)
-                pushFxVert(skidBuffer, x3, y, z3, r, g, b, a)
-                pushFxVert(skidBuffer, x2, y, z2, r, g, b, a)
+                pushFxVert(skidBuffer, x0, y0, z0, r, g, b, a)
+                pushFxVert(skidBuffer, x2, y2, z2, r, g, b, a)
+                pushFxVert(skidBuffer, x1, y1, z1, r, g, b, a)
+                pushFxVert(skidBuffer, x0, y0, z0, r, g, b, a)
+                pushFxVert(skidBuffer, x3, y3, z3, r, g, b, a)
+                pushFxVert(skidBuffer, x2, y2, z2, r, g, b, a)
             }
             vertCount += 6
         }
 
-        fun pushRibbon(pts: List<Vec2>, width: Float, y: Float, r: Float, g: Float, b: Float, a: Float) {
+        fun pushRibbon(
+            pts: List<Vec2>,
+            width: Float,
+            yOffset: Float,
+            r: Float, g: Float, b: Float, a: Float,
+            isBridge: Boolean = false
+        ) {
             if (pts.size < 2) return
+            val sampled = RoadSurfaceSampler.subdivideForTerrain(pts, stepMeters = 6f)
+            if (sampled.size < 2) return
+            val cumDist = RoadSurfaceSampler.computeCumulativeDistances(sampled)
+            val totalLen = cumDist.last().coerceAtLeast(1f)
+            val startGY = terrain.sampleHeight(sampled.first().x, sampled.first().z)
+            val endGY = terrain.sampleHeight(sampled.last().x, sampled.last().z)
+            val bridgeClear = min(6.5f, max(3.6f, totalLen * 0.22f))
             val halfW = width * 0.5f
-            for (i in 0 until pts.lastIndex) {
-                val p0 = pts[i]
-                val p1 = pts[i + 1]
+
+            fun heightAtSample(idx: Int): Float {
+                val pt = sampled[idx]
+                return if (isBridge) {
+                    val baseY = startGY + (endGY - startGY) * (cumDist[idx] / totalLen).coerceIn(0f, 1f)
+                    val gY = terrain.sampleHeight(pt.x, pt.z)
+                    val deckBase = max(baseY, gY)
+                    val ramp = RoadSurfaceSampler.bridgeRampFactor(cumDist[idx], totalLen)
+                    deckBase + ramp * bridgeClear + yOffset
+                } else {
+                    terrain.sampleHeight(pt.x, pt.z) + yOffset
+                }
+            }
+
+            for (i in 0 until sampled.lastIndex) {
+                val p0 = sampled[i]
+                val p1 = sampled[i + 1]
                 val dx = p1.x - p0.x
                 val dz = p1.z - p0.z
                 val len = sqrt(dx * dx + dz * dz)
                 if (len < 0.05f) continue
                 val rx = -dz / len
                 val rz = dx / len
+                val y0 = heightAtSample(i)
+                val y1 = heightAtSample(i + 1)
                 pushUpwardPreviewQuad(
-                    p0.x - rx * halfW, p0.z - rz * halfW,
-                    p0.x + rx * halfW, p0.z + rz * halfW,
-                    p1.x + rx * halfW, p1.z + rz * halfW,
-                    p1.x - rx * halfW, p1.z - rz * halfW,
-                    y = y, r = r, g = g, b = b, a = a
+                    p0.x - rx * halfW, y0, p0.z - rz * halfW,
+                    p0.x + rx * halfW, y0, p0.z + rz * halfW,
+                    p1.x + rx * halfW, y1, p1.z + rz * halfW,
+                    p1.x - rx * halfW, y1, p1.z - rz * halfW,
+                    r = r, g = g, b = b, a = a
                 )
             }
         }
 
-        fun pushDiscRing(cx: Float, cz: Float, radius: Float, y: Float, r: Float, g: Float, b: Float, a: Float) {
-            val sides = 14
+        fun pushDiscRing(cx: Float, cz: Float, radius: Float, yOffset: Float, r: Float, g: Float, b: Float, a: Float) {
+            val sides = 16
+            val cy = terrain.sampleHeight(cx, cz) + yOffset
             for (s in 0 until sides) {
                 if (vertCount + 3 > maxSkidVerts) return
                 val a0 = (s.toFloat() / sides) * (2f * PI.toFloat())
                 val a1 = ((s + 1).toFloat() / sides) * (2f * PI.toFloat())
                 val x0 = cx + cos(a0) * radius; val z0 = cz + sin(a0) * radius
                 val x1 = cx + cos(a1) * radius; val z1 = cz + sin(a1) * radius
-                pushFxVert(skidBuffer, cx, y, cz, r, g, b, a)
-                pushFxVert(skidBuffer, x1, y, z1, r, g, b, a)
-                pushFxVert(skidBuffer, x0, y, z0, r, g, b, a)
+                val y0 = terrain.sampleHeight(x0, z0) + yOffset
+                val y1 = terrain.sampleHeight(x1, z1) + yOffset
+                pushFxVert(skidBuffer, cx, cy, cz, r, g, b, a)
+                pushFxVert(skidBuffer, x1, y1, z1, r, g, b, a)
+                pushFxVert(skidBuffer, x0, y0, z0, r, g, b, a)
                 vertCount += 3
+            }
+        }
+
+        fun pushBrushOutline(cx: Float, cz: Float, radius: Float, thickness: Float, yOffset: Float, r: Float, g: Float, b: Float, a: Float) {
+            val sides = 28
+            val innerR = max(0.5f, radius - thickness * 0.5f)
+            val outerR = radius + thickness * 0.5f
+            for (s in 0 until sides) {
+                val a0 = (s.toFloat() / sides) * (2f * PI.toFloat())
+                val a1 = ((s + 1).toFloat() / sides) * (2f * PI.toFloat())
+                val c0 = cos(a0); val s0 = sin(a0)
+                val c1 = cos(a1); val s1 = sin(a1)
+                val ix0 = cx + c0 * innerR; val iz0 = cz + s0 * innerR
+                val ox0 = cx + c0 * outerR; val oz0 = cz + s0 * outerR
+                val ox1 = cx + c1 * outerR; val oz1 = cz + s1 * outerR
+                val ix1 = cx + c1 * innerR; val iz1 = cz + s1 * innerR
+                pushUpwardPreviewQuad(
+                    ix0, terrain.sampleHeight(ix0, iz0) + yOffset, iz0,
+                    ox0, terrain.sampleHeight(ox0, oz0) + yOffset, oz0,
+                    ox1, terrain.sampleHeight(ox1, oz1) + yOffset, oz1,
+                    ix1, terrain.sampleHeight(ix1, iz1) + yOffset, iz1,
+                    r = r, g = g, b = b, a = a
+                )
             }
         }
 
         val preview = builderPreviewRef.get()
 
-        // 1. Live Cities: Skylines road stroke preview + clean centerline guide
+        // 1. Live / Staged Cities: Skylines road or bridge draft ribbon + start/end node rings
         if (preview.strokePoints.size >= 2) {
-            pushRibbon(preview.strokePoints, preview.strokeWidth, 0.21f, 0.06f, 0.78f, 0.96f, 0.46f)
-            pushRibbon(preview.strokePoints, 0.55f, 0.23f, 0.95f, 0.98f, 1.0f, 0.85f)
+            val br = preview.isBridgeDraft
+            val rCol = if (br) 0.98f else 0.06f
+            val gCol = if (br) 0.68f else 0.78f
+            val bCol = if (br) 0.18f else 0.96f
+            pushRibbon(preview.strokePoints, preview.strokeWidth, 0.14f, rCol, gCol, bCol, 0.48f, isBridge = br)
+            pushRibbon(preview.strokePoints, 0.55f, 0.18f, 0.96f, 0.98f, 1.0f, 0.85f, isBridge = br)
+            val sPt = preview.strokePoints.first()
+            val ePt = preview.strokePoints.last()
+            pushDiscRing(sPt.x, sPt.z, 1.55f, 0.18f, 0.15f, 0.96f, 0.55f, 0.80f)
+            pushDiscRing(ePt.x, ePt.z, 1.55f, 0.18f, 0.12f, 0.86f, 1.0f, 0.80f)
         }
 
         // 2. Curve tangent guide lines (Start -> Control -> End)
         val cStart = preview.curveStart
         val cCtrl = preview.curveControl
         if (cStart != null && cCtrl != null) {
-            pushRibbon(listOf(cStart, cCtrl), 0.65f, 0.23f, 1.0f, 0.74f, 0.14f, 0.75f)
-            pushDiscRing(cCtrl.x, cCtrl.z, 1.8f, 0.24f, 1.0f, 0.74f, 0.14f, 0.85f)
+            pushRibbon(listOf(cStart, cCtrl), 0.65f, 0.16f, 1.0f, 0.74f, 0.14f, 0.75f)
+            pushDiscRing(cCtrl.x, cCtrl.z, 1.8f, 0.18f, 1.0f, 0.74f, 0.14f, 0.85f)
         }
 
         // 3. Highlighted existing road (for Upgrade or Bulldoze preview)
         val hiRoad = preview.highlightedRoad
         if (hiRoad != null) {
             if (preview.highlightIsDelete) {
-                pushRibbon(hiRoad.points, hiRoad.width + 1.0f, 0.22f, 0.95f, 0.20f, 0.24f, 0.55f)
+                pushRibbon(hiRoad.points, hiRoad.width + 1.0f, 0.16f, 0.95f, 0.20f, 0.24f, 0.55f, isBridge = hiRoad.isBridge)
             } else {
-                pushRibbon(hiRoad.points, hiRoad.width + 1.0f, 0.22f, 0.16f, 0.92f, 0.58f, 0.50f)
+                pushRibbon(hiRoad.points, hiRoad.width + 1.0f, 0.16f, 0.16f, 0.92f, 0.58f, 0.50f, isBridge = hiRoad.isBridge)
             }
         }
 
@@ -2039,14 +2448,36 @@ class RacingGLRenderer(
         val snapPt = preview.snapPoint
         if (snapPt != null && preview.snapKind != SnapKind.NONE) {
             when (preview.snapKind) {
-                SnapKind.NODE -> pushDiscRing(snapPt.x, snapPt.z, 2.2f, 0.24f, 0.15f, 0.96f, 0.55f, 0.78f)
-                SnapKind.SEGMENT -> pushDiscRing(snapPt.x, snapPt.z, 1.9f, 0.24f, 0.12f, 0.86f, 1.0f, 0.75f)
-                SnapKind.GRID -> pushDiscRing(snapPt.x, snapPt.z, 1.4f, 0.24f, 1.0f, 0.78f, 0.18f, 0.65f)
+                SnapKind.NODE -> pushDiscRing(snapPt.x, snapPt.z, 2.2f, 0.18f, 0.15f, 0.96f, 0.55f, 0.78f)
+                SnapKind.SEGMENT -> pushDiscRing(snapPt.x, snapPt.z, 1.9f, 0.18f, 0.12f, 0.86f, 1.0f, 0.75f)
+                SnapKind.GRID -> pushDiscRing(snapPt.x, snapPt.z, 1.4f, 0.18f, 1.0f, 0.78f, 0.18f, 0.65f)
                 SnapKind.NONE -> Unit
             }
         }
 
-        // 5. Highlight collar around selected 3D building
+        // 4b. Locked magnetic road section branching anchor (concentric emerald + cyan pulse ring)
+        val magPt = preview.magneticAnchor
+        if (magPt != null) {
+            pushDiscRing(magPt.x, magPt.z, 3.2f, 0.18f, 0.08f, 0.95f, 0.62f, 0.42f)
+            pushDiscRing(magPt.x, magPt.z, 1.85f, 0.20f, 0.16f, 0.98f, 1.0f, 0.90f)
+        }
+
+        // 4c. Live 3D Terrain Sculpt Brush Ring (draped over mountains & valleys)
+        val brushCenter = preview.terrainBrushCenter
+        val brushMode = preview.terrainBrushMode
+        if (brushCenter != null && brushMode != null) {
+            val (br, bg, bb) = when (brushMode) {
+                TerrainBrushMode.RAISE -> Triple(0.14f, 0.95f, 0.56f)
+                TerrainBrushMode.LOWER -> Triple(0.96f, 0.28f, 0.28f)
+                TerrainBrushMode.FLATTEN -> Triple(1.0f, 0.76f, 0.18f)
+                TerrainBrushMode.SMOOTH -> Triple(0.18f, 0.86f, 1.0f)
+            }
+            pushBrushOutline(brushCenter.x, brushCenter.z, preview.terrainBrushRadius, 1.15f, 0.20f, br, bg, bb, 0.88f)
+            pushBrushOutline(brushCenter.x, brushCenter.z, preview.terrainBrushRadius * 0.45f, 0.60f, 0.20f, br, bg, bb, 0.52f)
+            pushDiscRing(brushCenter.x, brushCenter.z, 1.4f, 0.22f, br, bg, bb, 0.85f)
+        }
+
+        // 5. Highlight collar around selected 3D building / structure
         val sel = selectedBuildingRef.get()
         if (sel != null) {
             val c = cos(sel.yawRad)
@@ -2055,52 +2486,52 @@ class RacingGLRenderer(
             val hl = sel.length * 0.5f + 1.05f
             fun wx(lx: Float, lz: Float) = sel.x + lx * c - lz * s
             fun wz(lx: Float, lz: Float) = sel.z + lx * s + lz * c
+            val sy = terrain.sampleHeight(sel.x, sel.z) + 0.14f
             pushUpwardPreviewQuad(
-                wx(-hw, -hl), wz(-hw, -hl),
-                wx(hw, -hl), wz(hw, -hl),
-                wx(hw, hl), wz(hw, hl),
-                wx(-hw, hl), wz(-hw, hl),
-                y = 0.20f, r = 1.0f, g = 0.52f, b = 0.14f, a = 0.50f
-            )
-        }
-
-        // 5b. Highlight collar around selected placed GLB 3D model
-        val selGlb = selectedGlbPlacementRef.get()
-        if (selGlb != null) {
-            val c = cos(selGlb.yawRad)
-            val s = sin(selGlb.yawRad)
-            val hw = selGlb.effectiveWidth * 0.5f + 1.15f
-            val hl = selGlb.effectiveLength * 0.5f + 1.15f
-            fun wx(lx: Float, lz: Float) = selGlb.x + lx * c - lz * s
-            fun wz(lx: Float, lz: Float) = selGlb.z + lx * s + lz * c
-            pushUpwardPreviewQuad(
-                wx(-hw, -hl), wz(-hw, -hl),
-                wx(hw, -hl), wz(hw, -hl),
-                wx(hw, hl), wz(hw, hl),
-                wx(-hw, hl), wz(-hw, hl),
-                y = 0.21f, r = 0.12f, g = 0.90f, b = 1.0f, a = 0.54f
+                wx(-hw, -hl), sy, wz(-hw, -hl),
+                wx(hw, -hl), sy, wz(hw, -hl),
+                wx(hw, hl), sy, wz(hw, hl),
+                wx(-hw, hl), sy, wz(-hw, hl),
+                r = 1.0f, g = 0.52f, b = 0.14f, a = 0.50f
             )
         }
 
         // 6. Subtle 3D center pivot crosshair (+) at camera look target
         val px = cameraController.builderPivotX
         val pz = cameraController.builderPivotZ
+        val py = terrain.sampleHeight(px, pz) + 0.18f
         val arm = 2.1f
         val thick = 0.20f
-        pushUpwardPreviewQuad(px - arm, pz - thick, px + arm, pz - thick, px + arm, pz + thick, px - arm, pz + thick, 0.22f, 0.2f, 0.95f, 0.58f, 0.68f)
-        pushUpwardPreviewQuad(px - thick, pz - arm, px + thick, pz - arm, px + thick, pz + arm, px - thick, pz + arm, 0.22f, 0.2f, 0.95f, 0.58f, 0.68f)
+        pushUpwardPreviewQuad(
+            px - arm, py, pz - thick, px + arm, py, pz - thick,
+            px + arm, py, pz + thick, px - arm, py, pz + thick,
+            0.2f, 0.95f, 0.58f, 0.68f
+        )
+        pushUpwardPreviewQuad(
+            px - thick, py, pz - arm, px + thick, py, pz - arm,
+            px + thick, py, pz + arm, px - thick, py, pz + arm,
+            0.2f, 0.95f, 0.58f, 0.68f
+        )
 
-        // 7. Custom Car Spawn Point pad & directional arrow (elevated to match surface height)
-        val cw = customWorldRef.get()
+        // 7. Custom Car Spawn Point pad & directional arrow
         val spX = cw.carSpawnX
         val spZ = cw.carSpawnZ
-        val spY = physics.sampleSurfaceHeight(spX, spZ, maxStepUpY = null) + 0.16f
-        pushDiscRing(spX, spZ, 2.75f, spY, 0.14f, 0.96f, 0.55f, 0.45f)
+        val spY = physics.sampleSurfaceHeight(spX, spZ, maxStepUpY = null) + 0.12f
         val fwdX = -sin(cw.carSpawnYaw)
         val fwdZ = -cos(cw.carSpawnYaw)
         val tipX = spX + fwdX * 4.4f
         val tipZ = spZ + fwdZ * 4.4f
-        pushRibbon(listOf(Vec2(spX, spZ), Vec2(tipX, tipZ)), 0.72f, spY + 0.02f, 0.16f, 0.98f, 0.60f, 0.92f)
+        pushDiscRing(spX, spZ, 2.75f, 0.14f, 0.14f, 0.96f, 0.55f, 0.45f)
+        val tipY = physics.sampleSurfaceHeight(tipX, tipZ, maxStepUpY = null) + 0.12f
+        val rx = -fwdZ * 0.36f
+        val rz = fwdX * 0.36f
+        pushUpwardPreviewQuad(
+            spX - rx, spY, spZ - rz,
+            spX + rx, spY, spZ + rz,
+            tipX + rx, tipY, tipZ + rz,
+            tipX - rx, tipY, tipZ - rz,
+            0.16f, 0.98f, 0.60f, 0.92f
+        )
 
         if (vertCount == 0) return
 
@@ -2140,131 +2571,56 @@ class RacingGLRenderer(
         GLES20.glUniform1f(f50UShininess, 28f)
         GLES20.glUniform1f(f50USpec, 0.30f)
         GLES20.glUniform3f(f50UEmissive, 0f, 0f, 0f)
+        GLES20.glUniform1f(f50UIsBuilding, 1f)
+        val nightGlow = if (settings.atmosphere == AtmospherePreset.NIGHT) 1f else 0f
+        GLES20.glUniform1f(f50UBuildingNightGlow, nightGlow)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, worldTextures.buildingTexId)
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, unitBuildingVbo.vboId)
-        GLES20.glVertexAttribPointer(f50APos, 3, GLES20.GL_FLOAT, false, 32, 0)
-        GLES20.glVertexAttribPointer(f50ANormal, 3, GLES20.GL_FLOAT, false, 32, 12)
-        GLES20.glVertexAttribPointer(f50AUV, 2, GLES20.GL_FLOAT, false, 32, 24)
 
+        if (sortedBuildingsWorldVersion != customWorld.version) {
+            cachedSortedBuildings = customWorld.buildings.sortedBy { it.shape }
+            sortedBuildingsWorldVersion = customWorld.version
+        }
+
+        var lastShape: BuildingShape? = null
         val cullDistSq = 1400f * 1400f
-        for (b in customWorld.buildings) {
+        for (b in cachedSortedBuildings) {
             val dx = b.x - camX; val dz = b.z - camZ
             if (dx * dx + dz * dz > cullDistSq) continue
+            val shapeVbo = buildingShapeVbos[b.shape] ?: buildingShapeVbos[BuildingShape.MODERN_FLAT] ?: continue
+            if (b.shape != lastShape) {
+                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, shapeVbo.vboId)
+                GLES20.glVertexAttribPointer(f50APos, 3, GLES20.GL_FLOAT, false, 32, 0)
+                GLES20.glVertexAttribPointer(f50ANormal, 3, GLES20.GL_FLOAT, false, 32, 12)
+                GLES20.glVertexAttribPointer(f50AUV, 2, GLES20.GL_FLOAT, false, 32, 24)
+                lastShape = b.shape
+            }
             val style = BuildingPalette.get(b.colorIndex)
             GLES20.glUniform4f(f50UBaseColor, style.r, style.g, style.b, 1f)
             val uTiles = max(1f, (max(b.width, b.length) / 5.0f))
             val vTiles = max(1f, (b.height / 3.8f))
             GLES20.glUniform2f(f50UUvScale, uTiles, vTiles)
+            val styleTier = when (b.shape) {
+                BuildingShape.CYBER_HELIX, BuildingShape.GRAVITY_SPIRE, BuildingShape.HOLO_PORTAL -> 2.0f
+                BuildingShape.MODERN_GARAGE, BuildingShape.MODERN_VILLA, BuildingShape.MODERN_FLAT,
+                BuildingShape.WTC_TWIN_TOWERS, BuildingShape.DIAGRID_TOWER, BuildingShape.GLASS_SKY_BRIDGE,
+                BuildingShape.FUEL_CANOPY, BuildingShape.HIGHWAY_GANTRY -> 1.0f
+                BuildingShape.HOUSE_GABLE, BuildingShape.GRANDSTAND, BuildingShape.BARRIER_WALL -> 0.0f
+            }
+            GLES20.glUniform3f(f50UBuildingSeed, ((b.id % 997L).toFloat() + 1f), b.height, styleTier)
 
+            val by = customWorld.terrain.sampleHeight(b.x, b.z)
             Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, b.x, 0f, b.z)
+            Matrix.translateM(modelMatrix, 0, b.x, by, b.z)
             Matrix.rotateM(modelMatrix, 0, Math.toDegrees(b.yawRad.toDouble()).toFloat(), 0f, 1f, 0f)
             Matrix.scaleM(modelMatrix, 0, b.width * 0.5f, b.height, b.length * 0.5f)
             Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
             GLES20.glUniformMatrix4fv(f50UMvp, 1, false, mvpMatrix, 0)
             GLES20.glUniformMatrix4fv(f50UModel, 1, false, modelMatrix, 0)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, unitBuildingVbo.vertexCount)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, shapeVbo.vertexCount)
         }
 
-        cleanupF50WorldTexturedState()
-    }
-
-    private fun getOrLoadGpuGlb(modelId: String): RuntimeGlbGpuModel? {
-        while (true) {
-            val dropId = pendingReleaseGlbIds.poll() ?: break
-            runtimeGlbModels.remove(dropId)?.release()
-            failedGlbIds.remove(dropId)
-        }
-        runtimeGlbModels[modelId]?.let { return it }
-        if (modelId in failedGlbIds) return null
-        val parsed = glbModelProvider?.invoke(modelId)
-        if (parsed == null) {
-            failedGlbIds.add(modelId)
-            return null
-        }
-        val gpu = RuntimeGlbLoader.uploadToGpu(modelId, parsed)
-        runtimeGlbModels[modelId] = gpu
-        return gpu
-    }
-
-    private fun renderCustomGlbModels(
-        customWorld: CustomWorldData,
-        settings: GraphicsSettings,
-        shadowModeFloat: Float
-    ) {
-        if (customWorld.customModels.isEmpty()) return
-
-        setupF50WorldTexturedUniforms(settings, shadowModeFloat)
-        GLES20.glUniform2f(f50UUvScale, 1f, 1f)
-
-        var lastTexId = -1
-
-        for (m in customWorld.customModels) {
-            val dx = m.x - camX; val dz = m.z - camZ
-            val halfExtent = max(m.effectiveWidth, m.effectiveLength) * 0.5f
-            val cullDist = halfExtent + 2200f
-            if (dx * dx + dz * dz > cullDist * cullDist) continue
-            val gpu = getOrLoadGpuGlb(m.modelId) ?: continue
-
-            Matrix.setIdentityM(modelMatrix, 0)
-            Matrix.translateM(modelMatrix, 0, m.x, m.offsetY, m.z)
-            Matrix.rotateM(modelMatrix, 0, Math.toDegrees(m.yawRad.toDouble()).toFloat(), 0f, 1f, 0f)
-            Matrix.scaleM(modelMatrix, 0, m.scale, m.scale, m.scale)
-            Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-            GLES20.glUniformMatrix4fv(f50UMvp, 1, false, mvpMatrix, 0)
-            GLES20.glUniformMatrix4fv(f50UModel, 1, false, modelMatrix, 0)
-
-            var blendActive = false
-            for (batch in gpu.batches) {
-                if (batch.isTransparent && !blendActive) {
-                    GLES20.glEnable(GLES20.GL_BLEND)
-                    GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
-                    GLES20.glDepthMask(false)
-                    blendActive = true
-                }
-                if (batch.isDoubleSided) {
-                    GLES20.glDisable(GLES20.GL_CULL_FACE)
-                } else {
-                    GLES20.glEnable(GLES20.GL_CULL_FACE)
-                }
-
-                GLES20.glUniform4f(f50UBaseColor, batch.r, batch.g, batch.b, batch.a)
-                GLES20.glUniform3f(f50UEmissive, batch.er, batch.eg, batch.eb)
-                GLES20.glUniform1f(f50UShininess, batch.shininess)
-                GLES20.glUniform1f(f50USpec, batch.specStrength)
-
-                if (batch.texId != 0) {
-                    GLES20.glUniform1f(f50UUseTex, 1f)
-                    if (batch.texId != lastTexId) {
-                        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, batch.texId)
-                        lastTexId = batch.texId
-                    }
-                } else {
-                    GLES20.glUniform1f(f50UUseTex, 0f)
-                }
-
-                GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, batch.vboId)
-                GLES20.glVertexAttribPointer(f50APos, 3, GLES20.GL_FLOAT, false, 32, 0)
-                GLES20.glVertexAttribPointer(f50ANormal, 3, GLES20.GL_FLOAT, false, 32, 12)
-                GLES20.glVertexAttribPointer(f50AUV, 2, GLES20.GL_FLOAT, false, 32, 24)
-
-                if (batch.iboId != 0) {
-                    GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, batch.iboId)
-                    GLES20.glDrawElements(GLES20.GL_TRIANGLES, batch.indexCount, GLES20.GL_UNSIGNED_SHORT, 0)
-                } else {
-                    GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
-                    GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, batch.vertexCount)
-                }
-            }
-
-            if (blendActive) {
-                GLES20.glDepthMask(true)
-                GLES20.glDisable(GLES20.GL_BLEND)
-            }
-            GLES20.glEnable(GLES20.GL_CULL_FACE)
-        }
-
-        GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GLES20.glUniform1f(f50UIsBuilding, 0f)
+        GLES20.glUniform1f(f50UBuildingNightGlow, 0f)
         cleanupF50WorldTexturedState()
     }
 
@@ -2274,7 +2630,7 @@ class RacingGLRenderer(
         GLES20.glUniform3f(f50UCamPos, camX, camY, camZ)
         GLES20.glUniform3fv(f50USunDir, 1, sunDir, 0)
         GLES20.glUniform3fv(f50USunColor, 1, sunColor, 0)
-        GLES20.glUniform1f(f50USunIntensity, settings.atmosphere.sunIntensity)
+        GLES20.glUniform1f(f50USunIntensity, effectiveSunIntensity)
         GLES20.glUniform3fv(f50UAmbSky, 1, ambSky, 0)
         GLES20.glUniform3fv(f50UAmbGnd, 1, ambGnd, 0)
         GLES20.glUniform3fv(f50UFogColor, 1, horizonColor, 0)
@@ -2290,11 +2646,23 @@ class RacingGLRenderer(
         GLES20.glUniform3f(f50UCarPos, physics.x, physics.y, physics.z)
         GLES20.glUniform3fv(f50UCarFwd, 1, carFwdVec, 0)
         GLES20.glUniform3fv(f50UCarRight, 1, carRightVec, 0)
+        GLES20.glUniform1f(f50UCarRearZ, if (::ferrariModel.isInitialized) ferrariModel.rearBumperZ else 2.20f)
+        GLES20.glUniform1f(f50UCarTailX, if (::ferrariModel.isInitialized) ferrariModel.tailSpanX else 0.62f)
         GLES20.glUniform1f(f50UBrakeGlow, 0f)
+        GLES20.glUniform1f(f50UBrakeMinZ, 999f)
+        GLES20.glUniform3f(f50UBrakeEmissive, 0f, 0f, 0f)
         val enhF50 = settings.enhancedGraphicsEnabled
         GLES20.glUniform1f(f50URealisticPbr, if (enhF50 && settings.realisticLightingEnabled) 1f else 0f)
         GLES20.glUniform1f(f50UVolumetricAtmo, if (enhF50 && settings.volumetricAtmosphereEnabled) 1f else 0f)
         GLES20.glUniform1f(f50USurfaceDetail, if (enhF50 && settings.surfaceDetailEnabled) 1f else 0f)
+        GLES20.glUniform1f(f50UIsCarBody, 0f)
+        GLES20.glUniform1f(f50URainIntensity, if (isWorldBuilderActive) 0f else settings.weather.rainIntensity)
+        GLES20.glUniform1f(f50UTime, elapsedSec)
+        GLES20.glUniform1f(f50UConditionMode, conditionModeFloat(settings.atmosphere))
+        GLES20.glUniform1f(f50ULightningBoost, lightningBoost)
+        GLES20.glUniform1f(f50UIsBuilding, 0f)
+        GLES20.glUniform1f(f50UBuildingNightGlow, 0f)
+        GLES20.glUniform3f(f50UBuildingSeed, 0f, 0f, 0f)
         GLES20.glUniform1i(f50UTex, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
 
@@ -2325,7 +2693,7 @@ class RacingGLRenderer(
         GLES20.glUniform3f(carUCamPos, camX, camY, camZ)
         GLES20.glUniform3fv(carUSunDir, 1, sunDir, 0)
         GLES20.glUniform3fv(carUSunColor, 1, sunColor, 0)
-        GLES20.glUniform1f(carUSunIntensity, settings.atmosphere.sunIntensity)
+        GLES20.glUniform1f(carUSunIntensity, effectiveSunIntensity)
         GLES20.glUniform3fv(carUAmbSky, 1, ambSky, 0)
         GLES20.glUniform3fv(carUAmbGnd, 1, ambGnd, 0)
         GLES20.glUniform3fv(carUFogColor, 1, horizonColor, 0)
@@ -2340,6 +2708,8 @@ class RacingGLRenderer(
         GLES20.glUniform3fv(carUZenith, 1, zenithColor, 0)
         GLES20.glUniform1f(carURealisticPbr, if (enhCar && settings.realisticLightingEnabled) 1f else 0f)
         GLES20.glUniform1f(carUVolumetricAtmo, if (enhCar && settings.volumetricAtmosphereEnabled) 1f else 0f)
+        GLES20.glUniform1f(carURainIntensity, if (isWorldBuilderActive) 0f else settings.weather.rainIntensity)
+        GLES20.glUniform1f(carULightningBoost, lightningBoost)
 
         GLES20.glEnableVertexAttribArray(carAPos)
         GLES20.glEnableVertexAttribArray(carANormal)
@@ -2423,9 +2793,13 @@ class RacingGLRenderer(
         fxShader.use()
         val clearance = (physics.y - physics.groundHeightUnderCar).coerceAtLeast(0f)
         val heightScale = (1f - clearance * 0.16f).coerceIn(0.42f, 1f)
+        val pitchDeg = Math.toDegrees(physics.pitchRad.toDouble()).toFloat()
+        val rollDeg = Math.toDegrees(physics.rollRad.toDouble()).toFloat()
         Matrix.setIdentityM(modelMatrix, 0)
-        Matrix.translateM(modelMatrix, 0, physics.x, physics.groundHeightUnderCar + 0.015f, physics.z)
+        Matrix.translateM(modelMatrix, 0, physics.x, physics.groundHeightUnderCar + 0.025f, physics.z)
         Matrix.rotateM(modelMatrix, 0, Math.toDegrees(physics.yaw.toDouble()).toFloat(), 0f, 1f, 0f)
+        Matrix.rotateM(modelMatrix, 0, pitchDeg * 0.75f, 1f, 0f, 0f)
+        Matrix.rotateM(modelMatrix, 0, rollDeg * 0.75f, 0f, 0f, 1f)
         Matrix.scaleM(modelMatrix, 0, heightScale, 1f, heightScale)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
 
@@ -2467,7 +2841,7 @@ class RacingGLRenderer(
         GLES20.glUniform3f(skUCamPos, camX, camY, camZ)
         GLES20.glUniform3fv(skUSunDir, 1, sunDir, 0)
         GLES20.glUniform3fv(skUSunColor, 1, sunColor, 0)
-        GLES20.glUniform1f(skUSunIntensity, settings.atmosphere.sunIntensity)
+        GLES20.glUniform1f(skUSunIntensity, effectiveSunIntensity)
         GLES20.glUniform3fv(skUAmbSky, 1, ambSky, 0)
         GLES20.glUniform3fv(skUAmbGnd, 1, ambGnd, 0)
         GLES20.glUniform3fv(skUFogColor, 1, horizonColor, 0)
@@ -2644,7 +3018,7 @@ class RacingGLRenderer(
         GLES20.glUniform3f(carUCamPos, camX, camY, camZ)
         GLES20.glUniform3fv(carUSunDir, 1, sunDir, 0)
         GLES20.glUniform3fv(carUSunColor, 1, sunColor, 0)
-        GLES20.glUniform1f(carUSunIntensity, settings.atmosphere.sunIntensity)
+        GLES20.glUniform1f(carUSunIntensity, effectiveSunIntensity)
         GLES20.glUniform3fv(carUAmbSky, 1, ambSky, 0)
         GLES20.glUniform3fv(carUAmbGnd, 1, ambGnd, 0)
         GLES20.glUniform3fv(carUFogColor, 1, horizonColor, 0)
@@ -2659,6 +3033,8 @@ class RacingGLRenderer(
         GLES20.glUniform3fv(carUZenith, 1, zenithColor, 0)
         GLES20.glUniform1f(carURealisticPbr, if (enhWpn && settings.realisticLightingEnabled) 1f else 0f)
         GLES20.glUniform1f(carUVolumetricAtmo, if (enhWpn && settings.volumetricAtmosphereEnabled) 1f else 0f)
+        GLES20.glUniform1f(carURainIntensity, if (isWorldBuilderActive) 0f else settings.weather.rainIntensity)
+        GLES20.glUniform1f(carULightningBoost, lightningBoost)
         GLES20.glEnableVertexAttribArray(carAPos)
         GLES20.glEnableVertexAttribArray(carANormal)
     }
@@ -2742,106 +3118,277 @@ class RacingGLRenderer(
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
 
+    private fun pushSmokeVert(
+        buf: FloatBuffer,
+        x: Float, y: Float, z: Float,
+        r: Float, g: Float, b: Float, a: Float,
+        u: Float, v: Float, seed: Float, age: Float
+    ) {
+        buf.put(x); buf.put(y); buf.put(z)
+        buf.put(r); buf.put(g); buf.put(b); buf.put(a)
+        buf.put(u); buf.put(v); buf.put(seed); buf.put(age)
+    }
+
     private fun renderSmokeParticles() {
         val rightX = viewMatrix[0]; val rightY = viewMatrix[4]; val rightZ = viewMatrix[8]
         val upX = viewMatrix[1]; val upY = viewMatrix[5]; val upZ = viewMatrix[9]
 
-        var vertCount = 0
+        var smokeVertCount = 0
         smokeBuffer.position(0)
-        for (p in physics.smokeParticles) {
-            if (!p.active || vertCount + 6 > maxSmokeVerts) continue
+        val particles = physics.smokeParticles
+        for (idx in particles.indices) {
+            val p = particles[idx]
+            if (!p.active || smokeVertCount + 6 > maxSmokeVerts) continue
             val t = (p.age / p.maxAge).coerceIn(0f, 1f)
-            val a = p.alpha * (1f - t) * (1f - t)
-            if (a < 0.015f) continue
+            val fadeIn = (t / 0.14f).coerceIn(0f, 1f)
+            val fadeOut = (1f - t) * (1f - t)
+            val a = p.alpha * fadeIn * fadeOut
+            if (a < 0.012f) continue
 
-            val hs = p.size * 0.5f
-            val rx = rightX * hs; val ry = rightY * hs; val rz = rightZ * hs
-            val ux = upX * hs; val uy = upY * hs; val uz = upZ * hs
+            val seed = ((idx * 0.618034f) % 1f)
+            val angle = seed * (2f * PI.toFloat()) + t * 0.75f
+            val ca = cos(angle); val sa = sin(angle)
+
+            val hs = p.size * 0.62f
+            val rxBase = rightX * hs; val ryBase = rightY * hs; val rzBase = rightZ * hs
+            val uxBase = upX * hs; val uyBase = upY * hs; val uzBase = upZ * hs
+
+            val rx = rxBase * ca + uxBase * sa; val ry = ryBase * ca + uyBase * sa; val rz = rzBase * ca + uzBase * sa
+            val ux = uxBase * ca - rxBase * sa; val uy = uyBase * ca - ryBase * sa; val uz = uzBase * ca - rzBase * sa
+
+            val cr: Float
+            val cg: Float
+            val cb: Float
+            if (p.isWaterSpray) {
+                val mist = 0.78f + 0.14f * (1f - t)
+                cr = mist * 0.90f
+                cg = mist * 0.96f
+                cb = min(1.0f, mist * 1.05f)
+            } else if (p.isDirtDust) {
+                val dust = 0.72f + 0.14f * (1f - t)
+                cr = dust * 0.80f
+                cg = dust * 0.64f
+                cb = dust * 0.45f
+            } else {
+                val tint = 0.86f + 0.07f * (1f - t)
+                cr = tint; cg = tint + 0.01f; cb = tint + 0.025f
+            }
 
             val x0 = p.x - rx - ux; val y0 = p.y - ry - uy; val z0 = p.z - rz - uz
             val x1 = p.x + rx - ux; val y1 = p.y + ry - uy; val z1 = p.z + rz - uz
             val x2 = p.x + rx + ux; val y2 = p.y + ry + uy; val z2 = p.z + rz + uz
             val x3 = p.x - rx + ux; val y3 = p.y - ry + uy; val z3 = p.z - rz + uz
 
-            pushFxVert(smokeBuffer, x0, y0, z0, 0.88f, 0.89f, 0.92f, a)
-            pushFxVert(smokeBuffer, x1, y1, z1, 0.88f, 0.89f, 0.92f, a)
-            pushFxVert(smokeBuffer, x2, y2, z2, 0.88f, 0.89f, 0.92f, a)
+            pushSmokeVert(smokeBuffer, x0, y0, z0, cr, cg, cb, a, -1f, -1f, seed, t)
+            pushSmokeVert(smokeBuffer, x1, y1, z1, cr, cg, cb, a,  1f, -1f, seed, t)
+            pushSmokeVert(smokeBuffer, x2, y2, z2, cr, cg, cb, a,  1f,  1f, seed, t)
 
-            pushFxVert(smokeBuffer, x0, y0, z0, 0.88f, 0.89f, 0.92f, a)
-            pushFxVert(smokeBuffer, x2, y2, z2, 0.88f, 0.89f, 0.92f, a)
-            pushFxVert(smokeBuffer, x3, y3, z3, 0.88f, 0.89f, 0.92f, a)
-            vertCount += 6
+            pushSmokeVert(smokeBuffer, x0, y0, z0, cr, cg, cb, a, -1f, -1f, seed, t)
+            pushSmokeVert(smokeBuffer, x2, y2, z2, cr, cg, cb, a,  1f,  1f, seed, t)
+            pushSmokeVert(smokeBuffer, x3, y3, z3, cr, cg, cb, a, -1f,  1f, seed, t)
+            smokeVertCount += 6
         }
 
-        // Bullet tracers from Trevor's gunshots
-        for (tr in characterPhysics.bulletTracers) {
-            if (!tr.active || vertCount + 6 > maxSmokeVerts) continue
-            val tFade = (1f - tr.age / tr.maxAge).coerceIn(0f, 1f)
-            val hw = 0.028f * tFade
-            val ux = upX * hw; val uy = upY * hw; val uz = upZ * hw
-            pushFxVert(smokeBuffer, tr.x1 - ux, tr.y1 - uy, tr.z1 - uz, 1.0f, 0.92f, 0.52f, tFade * 0.92f)
-            pushFxVert(smokeBuffer, tr.x1 + ux, tr.y1 + uy, tr.z1 + uz, 1.0f, 0.92f, 0.52f, tFade * 0.92f)
-            pushFxVert(smokeBuffer, tr.x2 + ux, tr.y2 + uy, tr.z2 + uz, 1.0f, 0.65f, 0.18f, tFade * 0.72f)
-
-            pushFxVert(smokeBuffer, tr.x1 - ux, tr.y1 - uy, tr.z1 - uz, 1.0f, 0.92f, 0.52f, tFade * 0.92f)
-            pushFxVert(smokeBuffer, tr.x2 + ux, tr.y2 + uy, tr.z2 + uz, 1.0f, 0.65f, 0.18f, tFade * 0.72f)
-            pushFxVert(smokeBuffer, tr.x2 - ux, tr.y2 - uy, tr.z2 - uz, 1.0f, 0.65f, 0.18f, tFade * 0.72f)
-            vertCount += 6
-        }
-
-        // Muzzle flash billboard
-        if (currentPlayerMode == PlayerMode.ON_FOOT && characterPhysics.muzzleFlashTimer > 0f && vertCount + 6 <= maxSmokeVerts) {
+        // Muzzle flash soft radial core glow (seed < 0)
+        if (currentPlayerMode == PlayerMode.ON_FOOT && characterPhysics.muzzleFlashTimer > 0f && smokeVertCount + 6 <= maxSmokeVerts) {
             val mf = (characterPhysics.muzzleFlashTimer / 0.085f).coerceIn(0f, 1f)
-            val hs = 0.24f * (0.65f + 0.55f * mf)
+            val hs = 0.28f * (0.65f + 0.55f * mf)
             val mx = characterPhysics.muzzleWorldX; val my = characterPhysics.muzzleWorldY; val mz = characterPhysics.muzzleWorldZ
             val rx = rightX * hs; val ry = rightY * hs; val rz = rightZ * hs
             val ux = upX * hs; val uy = upY * hs; val uz = upZ * hs
-            pushFxVert(smokeBuffer, mx - rx - ux, my - ry - uy, mz - rz - uz, 1.0f, 0.88f, 0.40f, mf * 0.95f)
-            pushFxVert(smokeBuffer, mx + rx - ux, my + ry - uy, mz + rz - uz, 1.0f, 0.88f, 0.40f, mf * 0.95f)
-            pushFxVert(smokeBuffer, mx + rx + ux, my + ry + uy, mz + rz + uz, 1.0f, 0.96f, 0.75f, mf * 0.95f)
-            pushFxVert(smokeBuffer, mx - rx - ux, my - ry - uy, mz - rz - uz, 1.0f, 0.88f, 0.40f, mf * 0.95f)
-            pushFxVert(smokeBuffer, mx + rx + ux, my + ry + uy, mz + rz + uz, 1.0f, 0.96f, 0.75f, mf * 0.95f)
-            pushFxVert(smokeBuffer, mx - rx + ux, my - ry + uy, mz - rz + uz, 1.0f, 0.88f, 0.40f, mf * 0.95f)
+            pushSmokeVert(smokeBuffer, mx - rx - ux, my - ry - uy, mz - rz - uz, 1.0f, 0.84f, 0.36f, mf * 0.95f, -1f, -1f, -1f, mf)
+            pushSmokeVert(smokeBuffer, mx + rx - ux, my + ry - uy, mz + rz - uz, 1.0f, 0.84f, 0.36f, mf * 0.95f,  1f, -1f, -1f, mf)
+            pushSmokeVert(smokeBuffer, mx + rx + ux, my + ry + uy, mz + rz + uz, 1.0f, 0.95f, 0.72f, mf * 0.95f,  1f,  1f, -1f, mf)
+            pushSmokeVert(smokeBuffer, mx - rx - ux, my - ry - uy, mz - rz - uz, 1.0f, 0.84f, 0.36f, mf * 0.95f, -1f, -1f, -1f, mf)
+            pushSmokeVert(smokeBuffer, mx + rx + ux, my + ry + uy, mz + rz + uz, 1.0f, 0.95f, 0.72f, mf * 0.95f,  1f,  1f, -1f, mf)
+            pushSmokeVert(smokeBuffer, mx - rx + ux, my - ry + uy, mz - rz + uz, 1.0f, 0.84f, 0.36f, mf * 0.95f, -1f,  1f, -1f, mf)
+            smokeVertCount += 6
+        }
+
+        // Frag grenade blast flashes (soft radial glow, no square edges)
+        for (bf in characterPhysics.blastFlashes) {
+            if (!bf.active || smokeVertCount + 6 > maxSmokeVerts) continue
+            val prog = (bf.age / bf.maxAge).coerceIn(0f, 1f)
+            val hs = bf.radius * (0.42f + 0.68f * prog)
+            val alpha = (1f - prog) * (1f - prog) * 0.95f
+            val rx = rightX * hs; val ry = rightY * hs; val rz = rightZ * hs
+            val ux = upX * hs; val uy = upY * hs; val uz = upZ * hs
+            pushSmokeVert(smokeBuffer, bf.x - rx - ux, bf.y - ry - uy, bf.z - rz - uz, 1.0f, 0.56f, 0.14f, alpha, -1f, -1f, -1f, prog)
+            pushSmokeVert(smokeBuffer, bf.x + rx - ux, bf.y + ry - uy, bf.z + rz - uz, 1.0f, 0.56f, 0.14f, alpha,  1f, -1f, -1f, prog)
+            pushSmokeVert(smokeBuffer, bf.x + rx + ux, bf.y + ry + uy, bf.z + rz + uz, 1.0f, 0.92f, 0.48f, alpha,  1f,  1f, -1f, prog)
+            pushSmokeVert(smokeBuffer, bf.x - rx - ux, bf.y - ry - uy, bf.z - rz - uz, 1.0f, 0.56f, 0.14f, alpha, -1f, -1f, -1f, prog)
+            pushSmokeVert(smokeBuffer, bf.x + rx + ux, bf.y + ry + uy, bf.z + rz + uz, 1.0f, 0.92f, 0.48f, alpha,  1f,  1f, -1f, prog)
+            pushSmokeVert(smokeBuffer, bf.x - rx + ux, bf.y - ry + uy, bf.z - rz + uz, 1.0f, 0.56f, 0.14f, alpha, -1f,  1f, -1f, prog)
+            smokeVertCount += 6
+        }
+
+        if (smokeVertCount > 0) {
+            smokeBuffer.position(0)
+            smokeShader.use()
+            GLES20.glUniformMatrix4fv(smokeUMvp, 1, false, vpMatrix, 0)
+            GLES20.glUniform3fv(smokeUSunColor, 1, sunColor, 0)
+            GLES20.glUniform3fv(smokeUAmbSky, 1, ambSky, 0)
+            GLES20.glUniform3fv(smokeUFogColor, 1, horizonColor, 0)
+
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, smokeVboId)
+            GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, smokeVertCount * 44, smokeBuffer)
+
+            GLES20.glEnableVertexAttribArray(smokeAPos)
+            GLES20.glVertexAttribPointer(smokeAPos, 3, GLES20.GL_FLOAT, false, 44, 0)
+            GLES20.glEnableVertexAttribArray(smokeAColor)
+            GLES20.glVertexAttribPointer(smokeAColor, 4, GLES20.GL_FLOAT, false, 44, 12)
+            GLES20.glEnableVertexAttribArray(smokeAShape)
+            GLES20.glVertexAttribPointer(smokeAShape, 4, GLES20.GL_FLOAT, false, 44, 28)
+
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, smokeVertCount)
+            GLES20.glEnable(GLES20.GL_CULL_FACE)
+
+            GLES20.glDisableVertexAttribArray(smokeAPos)
+            GLES20.glDisableVertexAttribArray(smokeAColor)
+            GLES20.glDisableVertexAttribArray(smokeAShape)
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        }
+
+        // Bullet tracers from Trevor's gunshots (drawn via fxShader using skidBuffer/skidVboId after skidMarks)
+        var tracerVertCount = 0
+        skidBuffer.position(0)
+        for (tr in characterPhysics.bulletTracers) {
+            if (!tr.active || tracerVertCount + 6 > maxSkidVerts) continue
+            val tFade = (1f - tr.age / tr.maxAge).coerceIn(0f, 1f)
+            val hw = 0.028f * tFade
+            val ux = upX * hw; val uy = upY * hw; val uz = upZ * hw
+            pushFxVert(skidBuffer, tr.x1 - ux, tr.y1 - uy, tr.z1 - uz, 1.0f, 0.92f, 0.52f, tFade * 0.92f)
+            pushFxVert(skidBuffer, tr.x1 + ux, tr.y1 + uy, tr.z1 + uz, 1.0f, 0.92f, 0.52f, tFade * 0.92f)
+            pushFxVert(skidBuffer, tr.x2 + ux, tr.y2 + uy, tr.z2 + uz, 1.0f, 0.65f, 0.18f, tFade * 0.72f)
+
+            pushFxVert(skidBuffer, tr.x1 - ux, tr.y1 - uy, tr.z1 - uz, 1.0f, 0.92f, 0.52f, tFade * 0.92f)
+            pushFxVert(skidBuffer, tr.x2 + ux, tr.y2 + uy, tr.z2 + uz, 1.0f, 0.65f, 0.18f, tFade * 0.72f)
+            pushFxVert(skidBuffer, tr.x2 - ux, tr.y2 - uy, tr.z2 - uz, 1.0f, 0.65f, 0.18f, tFade * 0.72f)
+            tracerVertCount += 6
+        }
+
+        if (tracerVertCount > 0) {
+            skidBuffer.position(0)
+            fxShader.use()
+            GLES20.glUniformMatrix4fv(fxUMvp, 1, false, vpMatrix, 0)
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, skidVboId)
+            GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, tracerVertCount * 28, skidBuffer)
+
+            GLES20.glEnableVertexAttribArray(fxAPos)
+            GLES20.glVertexAttribPointer(fxAPos, 3, GLES20.GL_FLOAT, false, 28, 0)
+            GLES20.glEnableVertexAttribArray(fxAColor)
+            GLES20.glVertexAttribPointer(fxAColor, 4, GLES20.GL_FLOAT, false, 28, 12)
+
+            GLES20.glDisable(GLES20.GL_CULL_FACE)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, tracerVertCount)
+            GLES20.glEnable(GLES20.GL_CULL_FACE)
+
+            GLES20.glDisableVertexAttribArray(fxAPos)
+            GLES20.glDisableVertexAttribArray(fxAColor)
+            GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        }
+    }
+
+    private fun renderRainAndSplashes(settings: GraphicsSettings) {
+        val intensity = settings.weather.rainIntensity.coerceIn(0f, 1f)
+        if (intensity < 0.01f) return
+
+        val focusX = if (currentPlayerMode == PlayerMode.ON_FOOT) characterPhysics.x else physics.x
+        val focusZ = if (currentPlayerMode == PlayerMode.ON_FOOT) characterPhysics.z else physics.z
+        val groundY = if (currentPlayerMode == PlayerMode.ON_FOOT) characterPhysics.y else physics.groundHeightUnderCar
+
+        val rightX = viewMatrix[0]
+        val rightY = viewMatrix[4]
+        val rightZ = viewMatrix[8]
+
+        val count = (rainDropCount * intensity).toInt().coerceIn(0, rainDropCount)
+        val fallSpeed = 19.5f + 8.5f * intensity
+        val windX = 1.6f * intensity + 0.5f
+        val windZ = -0.8f * intensity
+        val streakLen = 0.62f + 0.56f * intensity
+        val halfW = 0.015f
+        val rx = rightX * halfW
+        val ry = rightY * halfW
+        val rz = rightZ * halfW
+
+        val flashMul = 1f + lightningBoost * 0.45f
+        val baseR = (0.76f * flashMul).coerceAtMost(1f)
+        val baseG = (0.85f * flashMul).coerceAtMost(1f)
+        val baseB = (0.98f * flashMul).coerceAtMost(1f)
+        val topA = 0.10f * intensity
+        val botA = 0.44f * intensity
+
+        var vertCount = 0
+        rainBuffer.position(0)
+        for (i in 0 until count) {
+            if (vertCount + 6 > maxRainVerts) break
+            // Deterministic spatial hash around car/player
+            val hx = ((i * 73856093 xor 19349663) and 0xFFFF) / 65535f - 0.5f
+            val hz = ((i * 83492791 xor 297121507) and 0xFFFF) / 65535f - 0.5f
+            val hOff = ((i * 2654435761L) and 0xFFFF) / 65535f
+
+            val span = 34f
+            val fallPhase = ((elapsedSec * (fallSpeed / 14f) + hOff) % 1f + 1f) % 1f
+            val py = groundY + (1f - fallPhase) * 14.0f
+            val px = focusX + hx * span + windX * fallPhase * 1.4f
+            val pz = focusZ + hz * span + windZ * fallPhase * 1.4f
+
+            val tx = px - windX * 0.042f
+            val ty = py + streakLen
+            val tz = pz - windZ * 0.042f
+
+            pushFxVert(rainBuffer, px - rx, py - ry, pz - rz, baseR, baseG, baseB, botA)
+            pushFxVert(rainBuffer, px + rx, py + ry, pz + rz, baseR, baseG, baseB, botA)
+            pushFxVert(rainBuffer, tx + rx, ty + ry, tz + rz, baseR, baseG, baseB, topA)
+
+            pushFxVert(rainBuffer, px - rx, py - ry, pz - rz, baseR, baseG, baseB, botA)
+            pushFxVert(rainBuffer, tx + rx, ty + ry, tz + rz, baseR, baseG, baseB, topA)
+            pushFxVert(rainBuffer, tx - rx, ty - ry, tz - rz, baseR, baseG, baseB, topA)
             vertCount += 6
         }
 
-        // Frag grenade blast flashes
-        for (bf in characterPhysics.blastFlashes) {
-            if (!bf.active || vertCount + 6 > maxSmokeVerts) continue
-            val prog = (bf.age / bf.maxAge).coerceIn(0f, 1f)
-            val hs = bf.radius * (0.35f + 0.65f * prog)
-            val alpha = (1f - prog) * (1f - prog) * 0.92f
-            val rx = rightX * hs; val ry = rightY * hs; val rz = rightZ * hs
-            val ux = upX * hs; val uy = upY * hs; val uz = upZ * hs
-            pushFxVert(smokeBuffer, bf.x - rx - ux, bf.y - ry - uy, bf.z - rz - uz, 1.0f, 0.56f, 0.14f, alpha)
-            pushFxVert(smokeBuffer, bf.x + rx - ux, bf.y + ry - uy, bf.z + rz - uz, 1.0f, 0.56f, 0.14f, alpha)
-            pushFxVert(smokeBuffer, bf.x + rx + ux, bf.y + ry + uy, bf.z + rz + uz, 1.0f, 0.92f, 0.48f, alpha)
-            pushFxVert(smokeBuffer, bf.x - rx - ux, bf.y - ry - uy, bf.z - rz - uz, 1.0f, 0.56f, 0.14f, alpha)
-            pushFxVert(smokeBuffer, bf.x + rx + ux, bf.y + ry + uy, bf.z + rz + uz, 1.0f, 0.92f, 0.48f, alpha)
-            pushFxVert(smokeBuffer, bf.x - rx + ux, bf.y - ry + uy, bf.z - rz + uz, 1.0f, 0.56f, 0.14f, alpha)
+        // Subtle splash droplets near road level around car
+        val splashCount = (44 * intensity).toInt()
+        for (s in 0 until splashCount) {
+            if (vertCount + 6 > maxRainVerts) break
+            val cycle = ((elapsedSec * 2.8f + s * 0.37f) % 1f)
+            val rad = 18f
+            val sx0 = ((s * 49979687 xor 15485863) and 0xFFFF) / 65535f - 0.5f
+            val sz0 = ((s * 67867967 xor 32452843) and 0xFFFF) / 65535f - 0.5f
+            val px = focusX + sx0 * rad
+            val pz = focusZ + sz0 * rad
+            val py = groundY + 0.03f + sin(cycle * PI.toFloat()) * 0.18f
+            val sr = 0.032f * (0.5f + cycle * 0.8f)
+            val sa = (1f - cycle) * 0.36f * intensity
+            pushFxVert(rainBuffer, px - rightX * sr, py, pz - rightZ * sr, baseR, baseG, baseB, sa)
+            pushFxVert(rainBuffer, px + rightX * sr, py, pz + rightZ * sr, baseR, baseG, baseB, sa)
+            pushFxVert(rainBuffer, px + rightX * sr, py + sr * 1.4f, pz + rightZ * sr, baseR, baseG, baseB, sa * 0.4f)
+            pushFxVert(rainBuffer, px - rightX * sr, py, pz - rightZ * sr, baseR, baseG, baseB, sa)
+            pushFxVert(rainBuffer, px + rightX * sr, py + sr * 1.4f, pz + rightZ * sr, baseR, baseG, baseB, sa * 0.4f)
+            pushFxVert(rainBuffer, px - rightX * sr, py + sr * 1.4f, pz - rightZ * sr, baseR, baseG, baseB, sa * 0.4f)
             vertCount += 6
         }
 
         if (vertCount == 0) return
 
-        smokeBuffer.position(0)
-        fxShader.use()
-        GLES20.glUniformMatrix4fv(fxUMvp, 1, false, vpMatrix, 0)
+        rainBuffer.position(0)
+        rainShader.use()
+        GLES20.glUniformMatrix4fv(rainUMvp, 1, false, vpMatrix, 0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, rainVboId)
+        GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, vertCount * 28, rainBuffer)
 
-        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, smokeVboId)
-        GLES20.glBufferSubData(GLES20.GL_ARRAY_BUFFER, 0, vertCount * 28, smokeBuffer)
-
-        GLES20.glEnableVertexAttribArray(fxAPos)
-        GLES20.glVertexAttribPointer(fxAPos, 3, GLES20.GL_FLOAT, false, 28, 0)
-        GLES20.glEnableVertexAttribArray(fxAColor)
-        GLES20.glVertexAttribPointer(fxAColor, 4, GLES20.GL_FLOAT, false, 28, 12)
+        GLES20.glEnableVertexAttribArray(rainAPos)
+        GLES20.glVertexAttribPointer(rainAPos, 3, GLES20.GL_FLOAT, false, 28, 0)
+        GLES20.glEnableVertexAttribArray(rainAColor)
+        GLES20.glVertexAttribPointer(rainAColor, 4, GLES20.GL_FLOAT, false, 28, 12)
 
         GLES20.glDisable(GLES20.GL_CULL_FACE)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, vertCount)
         GLES20.glEnable(GLES20.GL_CULL_FACE)
 
-        GLES20.glDisableVertexAttribArray(fxAPos)
-        GLES20.glDisableVertexAttribArray(fxAColor)
+        GLES20.glDisableVertexAttribArray(rainAPos)
+        GLES20.glDisableVertexAttribArray(rainAColor)
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
 
@@ -2855,7 +3402,7 @@ class RacingGLRenderer(
         GLES20.glUniform3f(f50UCamPos, camX, camY, camZ)
         GLES20.glUniform3fv(f50USunDir, 1, sunDir, 0)
         GLES20.glUniform3fv(f50USunColor, 1, sunColor, 0)
-        GLES20.glUniform1f(f50USunIntensity, settings.atmosphere.sunIntensity)
+        GLES20.glUniform1f(f50USunIntensity, effectiveSunIntensity)
         GLES20.glUniform3fv(f50UAmbSky, 1, ambSky, 0)
         GLES20.glUniform3fv(f50UAmbGnd, 1, ambGnd, 0)
         GLES20.glUniform3fv(f50UFogColor, 1, horizonColor, 0)
@@ -2871,11 +3418,23 @@ class RacingGLRenderer(
         GLES20.glUniform3f(f50UCarPos, physics.x, physics.y, physics.z)
         GLES20.glUniform3fv(f50UCarFwd, 1, carFwdVec, 0)
         GLES20.glUniform3fv(f50UCarRight, 1, carRightVec, 0)
+        GLES20.glUniform1f(f50UCarRearZ, ferrariModel.rearBumperZ)
+        GLES20.glUniform1f(f50UCarTailX, ferrariModel.tailSpanX)
         GLES20.glUniform1f(f50UBrakeGlow, 0f)
+        GLES20.glUniform1f(f50UBrakeMinZ, 999f)
+        GLES20.glUniform3f(f50UBrakeEmissive, 0f, 0f, 0f)
         val enhCarF50 = settings.enhancedGraphicsEnabled
         GLES20.glUniform1f(f50URealisticPbr, if (enhCarF50 && settings.realisticLightingEnabled) 1f else 0f)
         GLES20.glUniform1f(f50UVolumetricAtmo, if (enhCarF50 && settings.volumetricAtmosphereEnabled) 1f else 0f)
         GLES20.glUniform1f(f50USurfaceDetail, if (enhCarF50 && settings.surfaceDetailEnabled) 1f else 0f)
+        GLES20.glUniform1f(f50UIsCarBody, 1f)
+        GLES20.glUniform1f(f50URainIntensity, if (isWorldBuilderActive) 0f else settings.weather.rainIntensity)
+        GLES20.glUniform1f(f50UTime, elapsedSec)
+        GLES20.glUniform1f(f50UConditionMode, conditionModeFloat(settings.atmosphere))
+        GLES20.glUniform1f(f50ULightningBoost, lightningBoost)
+        GLES20.glUniform1f(f50UIsBuilding, 0f)
+        GLES20.glUniform1f(f50UBuildingNightGlow, 0f)
+        GLES20.glUniform3f(f50UBuildingSeed, 0f, 0f, 0f)
         GLES20.glUniform2f(f50UUvScale, 1f, 1f)
         GLES20.glUniform1i(f50UTex, 0)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -2938,6 +3497,39 @@ class RacingGLRenderer(
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         GLES20.glBindBuffer(GLES20.GL_ELEMENT_ARRAY_BUFFER, 0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+
+        // Draw calibrated 3D red tail / stop / brake light lens clusters fitted to each car's rear profile
+        val runVbo = carTailRunVbo
+        val brkVbo = carTailBrakeVbo
+        if (runVbo != null || brkVbo != null) {
+            setupCarShaderForWeapons(settings, shadowModeFloat)
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.translateM(modelMatrix, 0, physics.x, physics.y + chassisLiftY, physics.z)
+            Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 1f, 0f)
+            Matrix.rotateM(modelMatrix, 0, pitchDeg, 1f, 0f, 0f)
+            Matrix.rotateM(modelMatrix, 0, rollDeg, 0f, 0f, 1f)
+
+            val dynBoost = if (settings.dynamicLightingEnabled) 1.0f else 0.55f
+            val braking = physics.isBrakingLight
+            GLES20.glEnable(GLES20.GL_POLYGON_OFFSET_FILL)
+            GLES20.glPolygonOffset(-2.0f, -2.5f)
+            if (runVbo != null) {
+                if (braking) {
+                    drawStaticVbo(runVbo, 1.0f, 0.08f, 0.05f, 1.48f * dynBoost, 0.10f * dynBoost, 0.05f * dynBoost, 96f, 0.90f)
+                } else {
+                    drawStaticVbo(runVbo, 0.88f, 0.05f, 0.05f, 0.52f * dynBoost, 0.025f * dynBoost, 0.02f * dynBoost, 72f, 0.75f)
+                }
+            }
+            if (brkVbo != null) {
+                if (braking) {
+                    drawStaticVbo(brkVbo, 1.0f, 0.10f, 0.06f, 1.85f * dynBoost, 0.13f * dynBoost, 0.06f * dynBoost, 110f, 0.95f)
+                } else {
+                    drawStaticVbo(brkVbo, 0.58f, 0.03f, 0.03f, 0.16f * dynBoost, 0.006f, 0.006f, 64f, 0.68f)
+                }
+            }
+            GLES20.glDisable(GLES20.GL_POLYGON_OFFSET_FILL)
+            cleanupCarShaderForWeapons()
+        }
     }
 
     private fun renderF50WheelAssembly(
@@ -2985,11 +3577,15 @@ class RacingGLRenderer(
         GLES20.glUniformMatrix4fv(f50UModel, 1, false, modelMatrix, 0)
 
         val dynBoost = if (settings.dynamicLightingEnabled) 1.0f else 0.55f
+        val braking = physics.isBrakingLight
         val isF50 = loadedCarPreset == CarPreset.FERRARI_F50
         var lastTexId = -1
+        var lastUseTex = -1f
         for (batch in batches) {
             var r = batch.r; var g = batch.g; var b = batch.b; var a = batch.a
             var er = batch.er; var eg = batch.eg; var eb = batch.eb
+            var brakeMinZ = 999f
+            var ber = 0f; var beg = 0f; var beb = 0f
 
             if (isF50 && batch.texName == "livery.jpg" && livery != CarLivery.PATROL_SPEC) {
                 r *= livery.primaryR
@@ -2999,12 +3595,20 @@ class RacingGLRenderer(
 
             if (batch.isGlass) {
                 if (r > 0.5f && g < 0.25f && b < 0.25f) {
-                    if (physics.isBrakingLight) {
-                        er = 1.15f * dynBoost; eg = 0.12f * dynBoost; eb = 0.08f * dynBoost
+                    if (braking) {
+                        er = 1.45f * dynBoost; eg = 0.11f * dynBoost; eb = 0.06f * dynBoost
                     } else {
-                        er = 0.35f * dynBoost; eg = 0.02f; eb = 0.02f
+                        er = 0.42f * dynBoost; eg = 0.02f; eb = 0.02f
                     }
                     a = a.coerceIn(0.65f, 0.92f)
+                } else if (loadedCarPreset == CarPreset.BUGATTI_EB110 && batch.texName.contains("brakelight", ignoreCase = true)) {
+                    brakeMinZ = 2.02f
+                    if (braking) {
+                        ber = 1.55f * dynBoost; beg = 0.09f * dynBoost; beb = 0.05f * dynBoost
+                    } else {
+                        ber = 0.48f * dynBoost; beg = 0.025f; beb = 0.02f
+                    }
+                    a = a.coerceIn(0.68f, 0.94f)
                 } else {
                     a = a.coerceIn(0.28f, 0.62f)
                 }
@@ -3019,21 +3623,93 @@ class RacingGLRenderer(
                 }
             } else if (batch.texName == "Light_Cluester.jpg" || batch.texName == "Light_Cluester_em.jpg") {
                 er += 0.36f * dynBoost; eg += 0.38f * dynBoost; eb += 0.44f * dynBoost
+                brakeMinZ = 1.88f
+                if (braking) {
+                    ber = 1.15f * dynBoost; beg = 0.06f * dynBoost; beb = 0.04f * dynBoost
+                } else {
+                    ber = 0.30f * dynBoost; beg = 0.015f; beb = 0.01f
+                }
+            } else {
+                when (loadedCarPreset) {
+                    CarPreset.LAMBORGHINI_COUNTACH -> {
+                        if (batch.er > 0.5f && r > 0.75f && g < 0.25f && b < 0.25f) {
+                            brakeMinZ = 2.15f
+                            if (braking) {
+                                er = 1.75f * dynBoost; eg = 0.11f * dynBoost; eb = 0.05f * dynBoost
+                            } else {
+                                er = 0.48f * dynBoost; eg = 0.03f; eb = 0.02f
+                            }
+                        }
+                    }
+                    CarPreset.BUGATTI_EB110 -> {
+                        if (batch.texName.contains("Blight", ignoreCase = true) || batch.texName.contains("brakelight", ignoreCase = true)) {
+                            brakeMinZ = 2.02f
+                            if (braking) {
+                                ber = 1.55f * dynBoost; beg = 0.09f * dynBoost; beb = 0.05f * dynBoost
+                            } else {
+                                ber = 0.48f * dynBoost; beg = 0.025f; beb = 0.02f
+                            }
+                        }
+                    }
+                    CarPreset.FERRARI_550_BARCHETTA -> {
+                        if (batch.texName.contains("brakelght", ignoreCase = true)) {
+                            brakeMinZ = 2.08f
+                            if (braking) {
+                                ber = 1.55f * dynBoost; beg = 0.09f * dynBoost; beb = 0.05f * dynBoost
+                            } else {
+                                ber = 0.46f * dynBoost; beg = 0.025f; beb = 0.02f
+                            }
+                        }
+                    }
+                    CarPreset.PORSCHE_930_TURBO -> {
+                        if (batch.texName.contains("930_lights", ignoreCase = true)) {
+                            brakeMinZ = 1.72f
+                            if (braking) {
+                                ber = 1.45f * dynBoost; beg = 0.08f * dynBoost; beb = 0.04f * dynBoost
+                            } else {
+                                ber = 0.44f * dynBoost; beg = 0.02f; beb = 0.015f
+                            }
+                        }
+                    }
+                    CarPreset.PORSCHE_CARRERA_4S -> {
+                        if (batch.texName.contains("tex_shiny", ignoreCase = true)) {
+                            brakeMinZ = 2.10f
+                            if (braking) {
+                                ber = 1.45f * dynBoost; beg = 0.08f * dynBoost; beb = 0.04f * dynBoost
+                            } else {
+                                ber = 0.44f * dynBoost; beg = 0.02f; beb = 0.015f
+                            }
+                        }
+                    }
+                    CarPreset.JIOTTO_CASPITA -> {
+                        if (batch.texName.contains("JiottoCHRM", ignoreCase = true)) {
+                            brakeMinZ = 2.08f
+                            if (braking) {
+                                ber = 1.35f * dynBoost; beg = 0.07f * dynBoost; beb = 0.04f * dynBoost
+                            } else {
+                                ber = 0.40f * dynBoost; beg = 0.02f; beb = 0.015f
+                            }
+                        }
+                    }
+                    CarPreset.FERRARI_F50 -> Unit
+                }
             }
 
             GLES20.glUniform4f(f50UBaseColor, r, g, b, a)
             GLES20.glUniform3f(f50UEmissive, er, eg, eb)
+            GLES20.glUniform1f(f50UBrakeMinZ, brakeMinZ)
+            GLES20.glUniform3f(f50UBrakeEmissive, ber, beg, beb)
             GLES20.glUniform1f(f50UShininess, batch.shininess)
             GLES20.glUniform1f(f50USpec, batch.specStrength)
 
-            if (batch.texId != 0) {
-                GLES20.glUniform1f(f50UUseTex, 1f)
-                if (batch.texId != lastTexId) {
-                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, batch.texId)
-                    lastTexId = batch.texId
-                }
-            } else {
-                GLES20.glUniform1f(f50UUseTex, 0f)
+            val wantTex = if (batch.texId != 0) 1f else 0f
+            if (wantTex != lastUseTex) {
+                GLES20.glUniform1f(f50UUseTex, wantTex)
+                lastUseTex = wantTex
+            }
+            if (batch.texId != 0 && batch.texId != lastTexId) {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, batch.texId)
+                lastTexId = batch.texId
             }
 
             GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, batch.vboId)

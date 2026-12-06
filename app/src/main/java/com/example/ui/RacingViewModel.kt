@@ -2,13 +2,12 @@ package com.example.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import com.example.data.GlbModelRepository
 import com.example.data.SettingsRepository
 import com.example.physics.AtmospherePreset
 import com.example.physics.BuilderSnapConfig
 import com.example.physics.BuilderTool
 import com.example.physics.BuildingPreset
+import com.example.physics.BuildingShape
 import com.example.physics.CameraMode
 import com.example.physics.CarLivery
 import com.example.physics.CarPreset
@@ -16,13 +15,10 @@ import com.example.physics.CharacterInputs
 import com.example.physics.ControlInputs
 import com.example.physics.ControlScheme
 import com.example.physics.CustomBuilding
-import com.example.physics.CustomGlbPlacement
 import com.example.physics.CustomWorldData
 import com.example.physics.DriveMode
 import com.example.physics.EnhancedGraphicsPreset
 import com.example.physics.GraphicsSettings
-import com.example.physics.ImportedGlbSummary
-import com.example.physics.ParsedGlbModel
 import com.example.physics.PlayerMode
 import com.example.physics.RoadDrawMode
 import com.example.physics.RoadNetworkGenerator
@@ -30,19 +26,20 @@ import com.example.physics.RoadPolyline
 import com.example.physics.RoadType
 import com.example.physics.SavedWorldSummary
 import com.example.physics.TelemetryState
+import com.example.physics.TerrainBrushMode
+import com.example.physics.TerrainField
 import com.example.physics.TestWorldTemplates
 import com.example.physics.TuningParams
 import com.example.physics.Vec2
 import com.example.physics.WeaponType
+import com.example.physics.WeatherDisaster
 import com.example.physics.WorldMode
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import java.io.InputStream
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.round
@@ -62,7 +59,11 @@ data class RacingUiState(
     val isWorldBuilderOpen: Boolean = false,
     val builderTool: BuilderTool = BuilderTool.DRAW_ROAD,
     val roadDrawMode: RoadDrawMode = RoadDrawMode.STRAIGHT,
-    val roadType: RoadType = RoadType.TWO_LANE,
+    val roadType: RoadType = RoadType.NORMAL,
+    val isBridgeDrawMode: Boolean = false,
+    val terrainBrushMode: TerrainBrushMode = TerrainBrushMode.RAISE,
+    val terrainBrushRadius: Float = 26f,
+    val terrainBrushStrength: Float = 2.8f,
     val snapConfig: BuilderSnapConfig = BuilderSnapConfig(),
     val stepSizeMeters: Float = 10f,
     val canUndo: Boolean = false,
@@ -72,25 +73,20 @@ data class RacingUiState(
         id = 0L,
         x = 0f,
         z = 0f,
-        width = 14f,
-        length = 10f,
-        height = 14f,
+        width = 18f,
+        length = 14f,
+        height = 21f,
         yawRad = 0f,
-        colorIndex = 0,
-        label = "Custom"
+        colorIndex = 2,
+        label = "Modern Flat",
+        shape = BuildingShape.MODERN_FLAT
     ),
     val currentMapName: String = "My Map",
     val savedWorlds: List<SavedWorldSummary> = emptyList(),
-    val importedGlbModels: List<ImportedGlbSummary> = emptyList(),
-    val activeGlbModelId: String? = null,
-    val selectedGlbPlacementId: Long? = null,
-    val glbTemplateScale: Float = 1.0f,
-    val glbTemplateYawRad: Float = 0f,
-    val glbImportStatusMessage: String? = null,
-    val isImportingGlb: Boolean = false,
     val isWorldFileSheetOpen: Boolean = false,
     val fileStatusMessage: String? = null,
     val isMuted: Boolean = false,
+    val isSirenActive: Boolean = false,
     val isTuningOpen: Boolean = false,
     val isSettingsOpen: Boolean = false,
     val isEnhancedGraphicsOpen: Boolean = false,
@@ -101,10 +97,8 @@ data class RacingUiState(
 class RacingViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repo = SettingsRepository(application)
-    private val glbRepo = GlbModelRepository(application)
 
     private val initialCustomWorld = repo.loadCustomWorld()
-    private val initialGlbModels = glbRepo.listImportedModels()
     private var nextEntityId: Long = computeNextId(initialCustomWorld)
 
     private val undoHistory = ArrayDeque<CustomWorldData>()
@@ -122,8 +116,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             customWorld = initialCustomWorld,
             currentMapName = repo.loadCurrentMapName(),
             savedWorlds = repo.listSavedWorldFiles(),
-            importedGlbModels = initialGlbModels,
-            activeGlbModelId = initialGlbModels.firstOrNull()?.modelId,
             isMuted = repo.loadMuted()
         )
     )
@@ -272,7 +264,14 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectCarPreset(preset: CarPreset) {
-        updateTuning { it.copy(carPreset = preset) }
+        _uiState.update { state ->
+            val updated = state.tuning.copy(carPreset = preset)
+            repo.saveTuning(updated)
+            state.copy(
+                tuning = updated,
+                isSirenActive = if (preset == CarPreset.FERRARI_F50) state.isSirenActive else false
+            )
+        }
     }
 
     fun updateTuning(transform: (TuningParams) -> TuningParams) {
@@ -307,6 +306,18 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun selectWeatherDisaster(weather: WeatherDisaster) {
+        updateSettings { it.copy(weather = weather) }
+    }
+
+    fun cycleWeatherDisaster() {
+        val all = WeatherDisaster.entries
+        updateSettings { current ->
+            val next = all[(all.indexOf(current.weather) + 1) % all.size]
+            current.copy(weather = next)
+        }
+    }
+
     fun applyEnhancedGraphicsPreset(preset: EnhancedGraphicsPreset) {
         updateSettings { it.withEnhancedPreset(preset) }
     }
@@ -328,6 +339,13 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
     fun setMuted(muted: Boolean) {
         repo.saveMuted(muted)
         _uiState.update { it.copy(isMuted = muted) }
+    }
+
+    fun toggleSiren() {
+        _uiState.update { state ->
+            val next = if (state.tuning.carPreset == CarPreset.FERRARI_F50) !state.isSirenActive else false
+            state.copy(isSirenActive = next)
+        }
     }
 
     fun setTuningOpen(open: Boolean) {
@@ -380,8 +398,7 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
                 worldMode = WorldMode.CUSTOM_WORLD,
                 isWorldBuilderOpen = false,
                 isWorldFileSheetOpen = false,
-                selectedBuildingId = null,
-                selectedGlbPlacementId = null
+                selectedBuildingId = null
             )
         }
     }
@@ -424,6 +441,112 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(roadType = type) }
     }
 
+    fun toggleBridgeDrawMode() {
+        _uiState.update { it.copy(isBridgeDrawMode = !it.isBridgeDrawMode) }
+    }
+
+    fun setTerrainBrushMode(mode: TerrainBrushMode) {
+        _uiState.update { it.copy(terrainBrushMode = mode, builderTool = BuilderTool.SCULPT_TERRAIN) }
+    }
+
+    fun setTerrainBrushRadius(radius: Float) {
+        _uiState.update { it.copy(terrainBrushRadius = radius.coerceIn(8f, 80f)) }
+    }
+
+    fun setTerrainBrushStrength(strength: Float) {
+        _uiState.update { it.copy(terrainBrushStrength = strength.coerceIn(0.5f, 8.0f)) }
+    }
+
+    fun beginTerrainStroke() {
+        pushUndo(_uiState.value.customWorld)
+        _uiState.update {
+            it.copy(
+                canUndo = undoHistory.isNotEmpty(),
+                canRedo = redoHistory.isNotEmpty()
+            )
+        }
+    }
+
+    fun sculptTerrainAt(worldX: Float, worldZ: Float, flattenTargetY: Float = 0f) {
+        val state = _uiState.value
+        val current = state.customWorld
+        val nextTerrain = current.terrain.applyBrush(
+            wx = worldX,
+            wz = worldZ,
+            mode = state.terrainBrushMode,
+            radius = state.terrainBrushRadius,
+            strength = state.terrainBrushStrength,
+            flattenTargetY = flattenTargetY
+        )
+        val updated = current.copy(
+            terrain = nextTerrain,
+            version = current.version + 1
+        )
+        repo.saveCustomWorld(updated, state.currentMapName)
+        _uiState.update {
+            it.copy(
+                customWorld = updated,
+                canUndo = undoHistory.isNotEmpty(),
+                canRedo = redoHistory.isNotEmpty()
+            )
+        }
+    }
+
+    fun applyTerrainPresetMountain() {
+        val state = _uiState.value
+        val current = state.customWorld
+        pushUndo(current)
+        val updated = current.copy(
+            terrain = current.terrain.applyMountainPreset(),
+            version = current.version + 1
+        )
+        repo.saveCustomWorld(updated, state.currentMapName)
+        _uiState.update {
+            it.copy(
+                customWorld = updated,
+                canUndo = undoHistory.isNotEmpty(),
+                canRedo = redoHistory.isNotEmpty()
+            )
+        }
+    }
+
+    fun applyTerrainPresetHills() {
+        val state = _uiState.value
+        val current = state.customWorld
+        pushUndo(current)
+        val updated = current.copy(
+            terrain = current.terrain.applyRollingHillsPreset(),
+            version = current.version + 1
+        )
+        repo.saveCustomWorld(updated, state.currentMapName)
+        _uiState.update {
+            it.copy(
+                customWorld = updated,
+                canUndo = undoHistory.isNotEmpty(),
+                canRedo = redoHistory.isNotEmpty()
+            )
+        }
+    }
+
+    fun resetTerrainFlat() {
+        val state = _uiState.value
+        val current = state.customWorld
+        if (current.terrain.isFlat) return
+        pushUndo(current)
+        val updated = current.copy(
+            terrain = TerrainField.FLAT,
+            version = current.version + 1
+        )
+        repo.saveCustomWorld(updated, state.currentMapName)
+        _uiState.update {
+            it.copy(
+                customWorld = updated,
+                canUndo = undoHistory.isNotEmpty(),
+                canRedo = redoHistory.isNotEmpty()
+            )
+        }
+    }
+
     fun toggleSnapRoads() {
         _uiState.update { it.copy(snapConfig = it.snapConfig.copy(snapToRoads = !it.snapConfig.snapToRoads)) }
     }
@@ -454,7 +577,8 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
     fun commitRoadPoints(
         rawPoints: List<Vec2>,
         roadType: RoadType = _uiState.value.roadType,
-        alreadyProcessed: Boolean = false
+        alreadyProcessed: Boolean = false,
+        isBridge: Boolean = _uiState.value.isBridgeDrawMode
     ) {
         val state = _uiState.value
         val current = state.customWorld
@@ -468,7 +592,7 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             }
             RoadNetworkGenerator.smoothAndSimplifyStroke(
                 rawPoints = processedRaw,
-                existingRoads = if (state.snapConfig.snapToRoads) current.roads else emptyList(),
+                existingRoads = if (state.snapConfig.snapToRoads && !isBridge) current.roads else emptyList(),
                 roadWidth = roadType.widthMeters
             )
         }
@@ -479,7 +603,9 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             id = nextEntityId++,
             points = finalPoints,
             width = roadType.widthMeters,
-            roadType = roadType
+            roadType = roadType,
+            isBridge = isBridge,
+            bridgeHeight = 6.5f
         )
         val newRoads = current.roads + newRoad
         val newIntersections = RoadNetworkGenerator.detectIntersections(newRoads)
@@ -531,26 +657,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
         val current = state.customWorld
         val pt = Vec2(worldX, worldZ)
 
-        val glbHit = RoadNetworkGenerator.hitTestGlbPlacement(pt, current.customModels)
-        if (glbHit != null) {
-            pushUndo(current)
-            val remainingM = current.customModels.filterNot { it.id == glbHit.id }
-            val updated = current.copy(
-                customModels = remainingM,
-                version = current.version + 1
-            )
-            repo.saveCustomWorld(updated, state.currentMapName)
-            _uiState.update {
-                it.copy(
-                    customWorld = updated,
-                    selectedGlbPlacementId = if (it.selectedGlbPlacementId == glbHit.id) null else it.selectedGlbPlacementId,
-                    canUndo = undoHistory.isNotEmpty(),
-                    canRedo = redoHistory.isNotEmpty()
-                )
-            }
-            return true
-        }
-
         val bHit = RoadNetworkGenerator.hitTestBuilding(pt, current.buildings)
         if (bHit != null) {
             pushUndo(current)
@@ -598,7 +704,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     selectedBuildingId = existingHit.id,
-                    selectedGlbPlacementId = null,
                     buildingTemplate = existingHit
                 )
             }
@@ -610,7 +715,13 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
     fun placeBuildingAt(worldX: Float, worldZ: Float) {
         val state = _uiState.value
         val tpl = state.buildingTemplate
-        val roadSnap = if (state.snapConfig.snapBuildingToRoad && state.customWorld.roads.isNotEmpty()) {
+        val isStraddleStructure = tpl.shape == BuildingShape.HIGHWAY_GANTRY || tpl.shape == BuildingShape.HOLO_PORTAL
+
+        val straddleAnchor = if (isStraddleStructure && state.snapConfig.snapBuildingToRoad && state.customWorld.roads.isNotEmpty()) {
+            RoadNetworkGenerator.findMagneticSectionAnchor(Vec2(worldX, worldZ), state.customWorld.roads, extraMargin = 14f)
+        } else null
+
+        val roadSnap = if (!isStraddleStructure && state.snapConfig.snapBuildingToRoad && state.customWorld.roads.isNotEmpty()) {
             RoadNetworkGenerator.computeRoadSideSnap(
                 worldPt = Vec2(worldX, worldZ),
                 buildingWidth = tpl.width,
@@ -622,7 +733,15 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
         val px: Float
         val pz: Float
         val yaw: Float
-        if (roadSnap != null && roadSnap.snappedToRoad) {
+        var finalWidth = tpl.width
+        if (straddleAnchor != null && straddleAnchor.roadAngleRad != null) {
+            px = straddleAnchor.point.x
+            pz = straddleAnchor.point.z
+            val ang = straddleAnchor.roadAngleRad
+            yaw = atan2(cos(ang), sin(ang))
+            val roadW = state.customWorld.roads.firstOrNull { it.id == straddleAnchor.roadId }?.width ?: 12f
+            finalWidth = max(tpl.width, roadW + 3.2f)
+        } else if (roadSnap != null && roadSnap.snappedToRoad) {
             px = roadSnap.x
             pz = roadSnap.z
             yaw = roadSnap.yawRad
@@ -637,12 +756,13 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             id = nextEntityId++,
             x = px.coerceIn(-5000f, 5000f),
             z = pz.coerceIn(-5000f, 5000f),
-            width = tpl.width,
+            width = finalWidth,
             length = tpl.length,
             height = tpl.height,
             yawRad = yaw,
             colorIndex = tpl.colorIndex,
-            label = tpl.label
+            label = tpl.label,
+            shape = tpl.shape
         )
         val updated = state.customWorld.copy(
             buildings = state.customWorld.buildings + created,
@@ -653,7 +773,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 customWorld = updated,
                 selectedBuildingId = created.id,
-                selectedGlbPlacementId = null,
                 buildingTemplate = created,
                 canUndo = undoHistory.isNotEmpty(),
                 canRedo = redoHistory.isNotEmpty()
@@ -692,7 +811,8 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
                 length = preset.length,
                 height = preset.height,
                 colorIndex = preset.colorIndex,
-                label = preset.name
+                label = preset.name,
+                shape = preset.shape
             )
         }
     }
@@ -834,7 +954,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 customWorld = restored,
                 selectedBuildingId = null,
-                selectedGlbPlacementId = null,
                 canUndo = undoHistory.isNotEmpty(),
                 canRedo = redoHistory.isNotEmpty()
             )
@@ -854,7 +973,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 customWorld = restored,
                 selectedBuildingId = null,
-                selectedGlbPlacementId = null,
                 canUndo = undoHistory.isNotEmpty(),
                 canRedo = redoHistory.isNotEmpty()
             )
@@ -863,7 +981,7 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearCustomWorld() {
         val current = _uiState.value.customWorld
-        if (current.roads.isEmpty() && current.buildings.isEmpty() && current.customModels.isEmpty()) return
+        if (current.roads.isEmpty() && current.buildings.isEmpty() && current.terrain.isFlat) return
         pushUndo(current)
         val cleared = CustomWorldData(version = current.version + 1)
         repo.saveCustomWorld(cleared, _uiState.value.currentMapName)
@@ -871,362 +989,9 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 customWorld = cleared,
                 selectedBuildingId = null,
-                selectedGlbPlacementId = null,
                 canUndo = undoHistory.isNotEmpty(),
                 canRedo = redoHistory.isNotEmpty()
             )
-        }
-    }
-
-    // ---- Local 3D GLB / ZIP Loader Actions ----
-
-    fun loadParsedGlbModel(modelId: String): ParsedGlbModel? = glbRepo.loadParsedModel(modelId)
-
-    fun importGlbPackageStream(
-        openStream: () -> InputStream?,
-        fileNameHint: String,
-        dropX: Float,
-        dropZ: Float
-    ) {
-        if (_uiState.value.isImportingGlb) return
-        _uiState.update {
-            it.copy(
-                builderTool = BuilderTool.IMPORT_GLB,
-                isImportingGlb = true,
-                glbImportStatusMessage = "Reading $fileNameHint..."
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = try {
-                val input = openStream() ?: throw IllegalStateException("Could not open selected file.")
-                input.use { stream ->
-                    glbRepo.importPackageStream(stream, fileNameHint) { status ->
-                        _uiState.update { it.copy(glbImportStatusMessage = status) }
-                    }
-                }
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
-            handleGlbImportResult(result, dropX, dropZ)
-        }
-    }
-
-    fun importGlbFromUrl(
-        rawUrl: String,
-        dropX: Float,
-        dropZ: Float
-    ) {
-        if (_uiState.value.isImportingGlb) return
-        val cleanUrl = rawUrl.trim()
-        if (cleanUrl.isEmpty()) {
-            reportGlbImportError("Paste a direct .glb or .zip download URL.")
-            return
-        }
-        _uiState.update {
-            it.copy(
-                builderTool = BuilderTool.IMPORT_GLB,
-                isImportingGlb = true,
-                glbImportStatusMessage = "Starting URL download..."
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val result = glbRepo.importPackageFromUrl(cleanUrl) { status ->
-                _uiState.update { it.copy(glbImportStatusMessage = status) }
-            }
-            handleGlbImportResult(result, dropX, dropZ)
-        }
-    }
-
-    fun importGlbPackageBytes(
-        rawBytes: ByteArray,
-        fileNameHint: String,
-        dropX: Float,
-        dropZ: Float
-    ) {
-        val result = glbRepo.importPackageBytes(rawBytes, fileNameHint)
-        handleGlbImportResult(result, dropX, dropZ)
-    }
-
-    @Synchronized
-    private fun handleGlbImportResult(
-        result: Result<ImportedGlbSummary>,
-        dropX: Float,
-        dropZ: Float
-    ) {
-        result.fold(
-            onSuccess = { summary ->
-                val state = _uiState.value
-                val current = state.customWorld
-                pushUndo(current)
-                val isDriveableMap = max(summary.baseWidth, summary.baseLength) >= 60f
-                val px = if (isDriveableMap) 0f else dropX.coerceIn(-5000f, 5000f)
-                val pz = if (isDriveableMap) 0f else dropZ.coerceIn(-5000f, 5000f)
-                val placed = CustomGlbPlacement(
-                    id = nextEntityId++,
-                    modelId = summary.modelId,
-                    label = summary.name,
-                    x = px,
-                    z = pz,
-                    scale = 1.0f,
-                    yawRad = 0f,
-                    baseWidth = summary.baseWidth,
-                    baseLength = summary.baseLength,
-                    baseHeight = summary.baseHeight,
-                    solidCollision = !isDriveableMap,
-                    offsetY = summary.suggestedOffsetY,
-                    suggestedOffsetY = summary.suggestedOffsetY
-                )
-                val updated = current.copy(
-                    customModels = current.customModels + placed,
-                    version = current.version + 1
-                )
-                repo.saveCustomWorld(updated, state.currentMapName)
-                val modeTag = if (isDriveableMap) "Driveable Map 1:1" else "Solid Prop"
-                val groundNote = if (abs(summary.suggestedOffsetY) > 0.25f) " • Auto-grounded" else ""
-                _uiState.update {
-                    it.copy(
-                        builderTool = BuilderTool.IMPORT_GLB,
-                        customWorld = updated,
-                        importedGlbModels = glbRepo.listImportedModels(),
-                        activeGlbModelId = summary.modelId,
-                        selectedGlbPlacementId = placed.id,
-                        selectedBuildingId = null,
-                        glbTemplateScale = 1.0f,
-                        glbTemplateYawRad = 0f,
-                        isImportingGlb = false,
-                        glbImportStatusMessage = "Loaded ${summary.name} ($modeTag$groundNote, ${summary.triangleCount} tris)",
-                        canUndo = undoHistory.isNotEmpty(),
-                        canRedo = redoHistory.isNotEmpty()
-                    )
-                }
-            },
-            onFailure = { err ->
-                _uiState.update {
-                    it.copy(
-                        builderTool = BuilderTool.IMPORT_GLB,
-                        isImportingGlb = false,
-                        glbImportStatusMessage = "Import error: ${err.message ?: "Invalid GLB/ZIP file"}"
-                    )
-                }
-            }
-        )
-    }
-
-    fun reportGlbImportError(message: String) {
-        _uiState.update {
-            it.copy(
-                builderTool = BuilderTool.IMPORT_GLB,
-                isImportingGlb = false,
-                glbImportStatusMessage = "Import error: $message"
-            )
-        }
-    }
-
-    fun selectGlbLibraryModel(modelId: String) {
-        _uiState.update {
-            it.copy(
-                activeGlbModelId = modelId,
-                selectedGlbPlacementId = null,
-                glbImportStatusMessage = null
-            )
-        }
-    }
-
-    fun deleteGlbFromLibrary(modelId: String) {
-        glbRepo.deleteImportedModel(modelId)
-        val updatedLibrary = glbRepo.listImportedModels()
-        val state = _uiState.value
-        val remainingPlaced = state.customWorld.customModels.filterNot { it.modelId == modelId }
-        val updatedWorld = if (remainingPlaced.size != state.customWorld.customModels.size) {
-            pushUndo(state.customWorld)
-            state.customWorld.copy(
-                customModels = remainingPlaced,
-                version = state.customWorld.version + 1
-            ).also { repo.saveCustomWorld(it, state.currentMapName) }
-        } else {
-            state.customWorld
-        }
-        _uiState.update {
-            it.copy(
-                customWorld = updatedWorld,
-                importedGlbModels = updatedLibrary,
-                activeGlbModelId = if (it.activeGlbModelId == modelId) updatedLibrary.firstOrNull()?.modelId else it.activeGlbModelId,
-                selectedGlbPlacementId = null,
-                selectedBuildingId = null,
-                glbImportStatusMessage = "Removed model from library.",
-                canUndo = undoHistory.isNotEmpty(),
-                canRedo = redoHistory.isNotEmpty()
-            )
-        }
-    }
-
-    fun tapMapInGlbMode(worldX: Float, worldZ: Float) {
-        val state = _uiState.value
-        val hit = RoadNetworkGenerator.hitTestGlbPlacement(Vec2(worldX, worldZ), state.customWorld.customModels)
-        if (hit != null) {
-            _uiState.update {
-                it.copy(
-                    selectedGlbPlacementId = hit.id,
-                    selectedBuildingId = null,
-                    activeGlbModelId = hit.modelId,
-                    glbTemplateScale = hit.scale,
-                    glbTemplateYawRad = hit.yawRad
-                )
-            }
-            return
-        }
-        placeActiveGlbAt(worldX, worldZ)
-    }
-
-    fun placeActiveGlbAt(worldX: Float, worldZ: Float) {
-        val state = _uiState.value
-        val targetModelId = state.activeGlbModelId ?: state.importedGlbModels.firstOrNull()?.modelId ?: return
-        val summary = state.importedGlbModels.firstOrNull { it.modelId == targetModelId } ?: return
-        val px = if (state.snapConfig.snapToGrid) snapScalar(worldX, 5f) else worldX
-        val pz = if (state.snapConfig.snapToGrid) snapScalar(worldZ, 5f) else worldZ
-        val scaleClamped = state.glbTemplateScale.coerceIn(0.05f, 200.0f)
-        val isDriveableMap = max(summary.baseWidth * scaleClamped, summary.baseLength * scaleClamped) >= 60f
-
-        pushUndo(state.customWorld)
-        val placed = CustomGlbPlacement(
-            id = nextEntityId++,
-            modelId = summary.modelId,
-            label = summary.name,
-            x = px.coerceIn(-5000f, 5000f),
-            z = pz.coerceIn(-5000f, 5000f),
-            scale = scaleClamped,
-            yawRad = state.glbTemplateYawRad,
-            baseWidth = summary.baseWidth,
-            baseLength = summary.baseLength,
-            baseHeight = summary.baseHeight,
-            solidCollision = !isDriveableMap,
-            offsetY = summary.suggestedOffsetY * scaleClamped,
-            suggestedOffsetY = summary.suggestedOffsetY
-        )
-        val updated = state.customWorld.copy(
-            customModels = state.customWorld.customModels + placed,
-            version = state.customWorld.version + 1
-        )
-        repo.saveCustomWorld(updated, state.currentMapName)
-        _uiState.update {
-            it.copy(
-                customWorld = updated,
-                activeGlbModelId = summary.modelId,
-                selectedGlbPlacementId = placed.id,
-                selectedBuildingId = null,
-                canUndo = undoHistory.isNotEmpty(),
-                canRedo = redoHistory.isNotEmpty()
-            )
-        }
-    }
-
-    fun duplicateSelectedGlb() {
-        val state = _uiState.value
-        val sel = state.customWorld.customModels.firstOrNull { it.id == state.selectedGlbPlacementId } ?: return
-        val step = sel.effectiveWidth + 3.0f
-        val nx = (sel.x + cos(sel.yawRad) * step).coerceIn(-5000f, 5000f)
-        val nz = (sel.z - sin(sel.yawRad) * step).coerceIn(-5000f, 5000f)
-        pushUndo(state.customWorld)
-        val copy = sel.copy(id = nextEntityId++, x = nx, z = nz)
-        val updated = state.customWorld.copy(
-            customModels = state.customWorld.customModels + copy,
-            version = state.customWorld.version + 1
-        )
-        repo.saveCustomWorld(updated, state.currentMapName)
-        _uiState.update {
-            it.copy(
-                customWorld = updated,
-                selectedGlbPlacementId = copy.id,
-                selectedBuildingId = null,
-                canUndo = undoHistory.isNotEmpty(),
-                canRedo = redoHistory.isNotEmpty()
-            )
-        }
-    }
-
-    fun stepSelectedGlbRelative(forwardMeters: Float, rightMeters: Float, camYaw: Float) {
-        val state = _uiState.value
-        val selId = state.selectedGlbPlacementId ?: return
-        val rightX = cos(camYaw); val rightZ = -sin(camYaw)
-        val fwdX = -sin(camYaw); val fwdZ = -cos(camYaw)
-        val dx = fwdX * forwardMeters + rightX * rightMeters
-        val dz = fwdZ * forwardMeters + rightZ * rightMeters
-        pushUndo(state.customWorld)
-        val updatedList = state.customWorld.customModels.map { m ->
-            if (m.id == selId) m.copy(x = (m.x + dx).coerceIn(-5000f, 5000f), z = (m.z + dz).coerceIn(-5000f, 5000f)) else m
-        }
-        val updatedWorld = state.customWorld.copy(customModels = updatedList, version = state.customWorld.version + 1)
-        repo.saveCustomWorld(updatedWorld, state.currentMapName)
-        _uiState.update {
-            it.copy(
-                customWorld = updatedWorld,
-                canUndo = undoHistory.isNotEmpty(),
-                canRedo = redoHistory.isNotEmpty()
-            )
-        }
-    }
-
-    fun moveSelectedGlbTo(worldX: Float, worldZ: Float) {
-        val state = _uiState.value
-        val selId = state.selectedGlbPlacementId ?: return
-        val px = if (state.snapConfig.snapToGrid) snapScalar(worldX, 5f) else worldX
-        val pz = if (state.snapConfig.snapToGrid) snapScalar(worldZ, 5f) else worldZ
-        val updatedList = state.customWorld.customModels.map { m ->
-            if (m.id == selId) m.copy(x = px.coerceIn(-5000f, 5000f), z = pz.coerceIn(-5000f, 5000f)) else m
-        }
-        val updatedWorld = state.customWorld.copy(customModels = updatedList, version = state.customWorld.version + 1)
-        repo.saveCustomWorld(updatedWorld, state.currentMapName)
-        _uiState.update { it.copy(customWorld = updatedWorld) }
-    }
-
-    fun updateSelectedGlb(transform: (CustomGlbPlacement) -> CustomGlbPlacement) {
-        _uiState.update { state ->
-            val selId = state.selectedGlbPlacementId
-            if (selId == null) {
-                val dummy = CustomGlbPlacement(0L, "", "", 0f, 0f, scale = state.glbTemplateScale, yawRad = state.glbTemplateYawRad)
-                val next = transform(dummy)
-                state.copy(
-                    glbTemplateScale = next.scale.coerceIn(0.05f, 200.0f),
-                    glbTemplateYawRad = next.yawRad
-                )
-            } else {
-                val updatedList = state.customWorld.customModels.map { m ->
-                    if (m.id == selId) {
-                        val t = transform(m)
-                        val clampedScale = t.scale.coerceIn(0.05f, 200.0f)
-                        val oldMaxFootprint = max(m.effectiveWidth, m.effectiveLength)
-                        val newMaxFootprint = max(m.baseWidth * clampedScale, m.baseLength * clampedScale)
-                        val autoDriveable = if (t.solidCollision == m.solidCollision &&
-                            m.solidCollision && oldMaxFootprint < 55f && newMaxFootprint >= 55f
-                        ) {
-                            false
-                        } else {
-                            t.solidCollision
-                        }
-                        t.copy(
-                            id = m.id,
-                            modelId = m.modelId,
-                            label = m.label,
-                            x = m.x,
-                            z = m.z,
-                            scale = clampedScale,
-                            offsetY = t.offsetY.coerceIn(-500f, 500f),
-                            solidCollision = autoDriveable
-                        )
-                    } else m
-                }
-                val updatedTarget = updatedList.firstOrNull { it.id == selId }
-                val updatedWorld = state.customWorld.copy(
-                    customModels = updatedList,
-                    version = state.customWorld.version + 1
-                )
-                repo.saveCustomWorld(updatedWorld, state.currentMapName)
-                state.copy(
-                    customWorld = updatedWorld,
-                    glbTemplateScale = updatedTarget?.scale ?: state.glbTemplateScale,
-                    glbTemplateYawRad = updatedTarget?.yawRad ?: state.glbTemplateYawRad
-                )
-            }
         }
     }
 
@@ -1278,24 +1043,6 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 customWorld = updated,
-                canUndo = undoHistory.isNotEmpty(),
-                canRedo = redoHistory.isNotEmpty()
-            )
-        }
-    }
-
-    fun deleteSelectedGlb() {
-        val state = _uiState.value
-        val selId = state.selectedGlbPlacementId ?: return
-        val remaining = state.customWorld.customModels.filterNot { it.id == selId }
-        if (remaining.size == state.customWorld.customModels.size) return
-        pushUndo(state.customWorld)
-        val updated = state.customWorld.copy(customModels = remaining, version = state.customWorld.version + 1)
-        repo.saveCustomWorld(updated, state.currentMapName)
-        _uiState.update {
-            it.copy(
-                customWorld = updated,
-                selectedGlbPlacementId = null,
                 canUndo = undoHistory.isNotEmpty(),
                 canRedo = redoHistory.isNotEmpty()
             )
@@ -1456,8 +1203,7 @@ class RacingViewModel(application: Application) : AndroidViewModel(application) 
     private fun computeNextId(data: CustomWorldData): Long {
         val maxR = data.roads.maxOfOrNull { it.id } ?: 0L
         val maxB = data.buildings.maxOfOrNull { it.id } ?: 0L
-        val maxM = data.customModels.maxOfOrNull { it.id } ?: 0L
-        return maxOf(maxR, maxB, maxM) + 1L
+        return maxOf(maxR, maxB) + 1L
     }
 
     private fun snapScalar(value: Float, grid: Float): Float = round(value / grid) * grid

@@ -22,12 +22,19 @@ enum class WorldMode(val label: String) {
 
 enum class BuilderTool(val label: String) {
     DRAW_ROAD("ROADS"),
+    SCULPT_TERRAIN("TERRAIN"),
     PLACE_BUILDING("BUILDINGS"),
-    IMPORT_GLB("3D GLB"),
     SET_SPAWN("SPAWN"),
     UPGRADE_ROAD("UPGRADE"),
     BULLDOZE("BULLDOZE"),
     PAN_MAP("CAMERA")
+}
+
+enum class TerrainBrushMode(val label: String) {
+    RAISE("Raise"),
+    LOWER("Lower"),
+    FLATTEN("Flatten"),
+    SMOOTH("Smooth")
 }
 
 enum class RoadDrawMode(val label: String) {
@@ -42,10 +49,11 @@ enum class RoadType(
     val widthMeters: Float,
     val laneCount: Int
 ) {
-    TWO_LANE("2-Lane Street", "2L", 8.0f, 2),
-    FOUR_LANE("4-Lane Avenue", "4L", 13.6f, 4),
-    HIGHWAY("Expressway", "HWY", 10.8f, 2),
-    ALLEY("Service Alley", "ALY", 5.6f, 1)
+    NORMAL("Normal Road", "NORMAL", 8.5f, 2),
+    PITCH("Pitch Road", "PITCH", 9.0f, 2),
+    MUD("Mud Road", "MUD", 7.4f, 1),
+    HIGHWAY("Highway", "HWY", 14.0f, 4),
+    NATIONAL_WAY("National Way", "NAT WAY", 17.5f, 4)
 }
 
 data class BuilderSnapConfig(
@@ -65,7 +73,10 @@ enum class CarPreset(
     val gripScale: Float = 1.0f,
     val accentR: Float = 0.96f,
     val accentG: Float = 0.35f,
-    val accentB: Float = 0.14f
+    val accentB: Float = 0.14f,
+    val engineAudioAsset: String = "sounds/engines/v12_lamborghini.vxvs",
+    val audioRpmScale: Float = 1.0f,
+    val hasTurboAudio: Boolean = false
 ) {
     FERRARI_F50(
         displayName = "Ferrari F50 Patrol",
@@ -77,7 +88,10 @@ enum class CarPreset(
         gripScale = 1.0f,
         accentR = 0.92f,
         accentG = 0.16f,
-        accentB = 0.16f
+        accentB = 0.16f,
+        engineAudioAsset = "sounds/engines/v12_lamborghini.vxvs",
+        audioRpmScale = 1.0f,
+        hasTurboAudio = false
     ),
     LAMBORGHINI_COUNTACH(
         displayName = "Lamborghini Countach LPI",
@@ -89,7 +103,10 @@ enum class CarPreset(
         gripScale = 1.04f,
         accentR = 0.96f,
         accentG = 0.78f,
-        accentB = 0.22f
+        accentB = 0.22f,
+        engineAudioAsset = "sounds/engines/v12_lamborghini.vxvs",
+        audioRpmScale = 1.0f,
+        hasTurboAudio = false
     ),
     BUGATTI_EB110(
         displayName = "Bugatti EB110 Super Sport",
@@ -101,7 +118,10 @@ enum class CarPreset(
         gripScale = 1.06f,
         accentR = 0.12f,
         accentG = 0.56f,
-        accentB = 0.98f
+        accentB = 0.98f,
+        engineAudioAsset = "sounds/engines/w12_bentley.vxvs",
+        audioRpmScale = 0.84f,
+        hasTurboAudio = true
     ),
     PORSCHE_930_TURBO(
         displayName = "Porsche 911 (930) Turbo",
@@ -113,7 +133,10 @@ enum class CarPreset(
         gripScale = 0.96f,
         accentR = 0.94f,
         accentG = 0.32f,
-        accentB = 0.18f
+        accentB = 0.18f,
+        engineAudioAsset = "sounds/engines/h6_porsche.vxvs",
+        audioRpmScale = 0.84f,
+        hasTurboAudio = true
     ),
     PORSCHE_CARRERA_4S(
         displayName = "Porsche 911 Carrera 4S",
@@ -125,7 +148,10 @@ enum class CarPreset(
         gripScale = 1.08f,
         accentR = 0.72f,
         accentG = 0.78f,
-        accentB = 0.86f
+        accentB = 0.86f,
+        engineAudioAsset = "sounds/engines/h6_porsche.vxvs",
+        audioRpmScale = 0.86f,
+        hasTurboAudio = false
     ),
     FERRARI_550_BARCHETTA(
         displayName = "Ferrari 550 Barchetta",
@@ -137,7 +163,10 @@ enum class CarPreset(
         gripScale = 1.01f,
         accentR = 0.34f,
         accentG = 0.72f,
-        accentB = 0.96f
+        accentB = 0.96f,
+        engineAudioAsset = "sounds/engines/v8_supercar.vxvs",
+        audioRpmScale = 1.0f,
+        hasTurboAudio = false
     ),
     JIOTTO_CASPITA(
         displayName = "Jiotto Caspita F1",
@@ -149,7 +178,10 @@ enum class CarPreset(
         gripScale = 1.05f,
         accentR = 0.92f,
         accentG = 0.94f,
-        accentB = 0.96f
+        accentB = 0.96f,
+        engineAudioAsset = "sounds/engines/audi_r8_v10.vxvs",
+        audioRpmScale = 1.08f,
+        hasTurboAudio = false
     )
 }
 
@@ -190,6 +222,48 @@ enum class ControlSize(val label: String, val scale: Float) {
     COMPACT("SMALL", 0.86f),
     STANDARD("NORMAL", 1.0f),
     LARGE("LARGE", 1.14f)
+}
+
+enum class WeatherDisaster(
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String,
+    val rainIntensity: Float,
+    val roadWetness: Float,
+    val stormOvercast: Float,
+    val tireGripScale: Float,
+    val lightningEnabled: Boolean
+) {
+    CLEAR(
+        label = "CLEAR",
+        shortLabel = "CLEAR",
+        subtitle = "Dry high-grip asphalt with crisp atmospheric sky & sharp shadows",
+        rainIntensity = 0.0f,
+        roadWetness = 0.0f,
+        stormOvercast = 0.0f,
+        tireGripScale = 1.0f,
+        lightningEnabled = false
+    ),
+    RAIN(
+        label = "MONSOON RAIN",
+        shortLabel = "RAIN",
+        subtitle = "Realistic downpour, puddle ripples, Forza wet car lacquer & reduced tire grip",
+        rainIntensity = 0.72f,
+        roadWetness = 0.86f,
+        stormOvercast = 0.52f,
+        tireGripScale = 0.80f,
+        lightningEnabled = false
+    ),
+    THUNDERSTORM(
+        label = "DISASTER STORM",
+        shortLabel = "STORM",
+        subtitle = "Torrential rain, deep flooded reflections, lightning flashes & slick hydroplane grip",
+        rainIntensity = 1.0f,
+        roadWetness = 1.0f,
+        stormOvercast = 0.84f,
+        tireGripScale = 0.68f,
+        lightningEnabled = true
+    )
 }
 
 enum class AtmospherePreset(
@@ -242,19 +316,19 @@ enum class AtmospherePreset(
     ),
     SUNRISE(
         label = "SUNRISE",
-        subtitle = "Coastal dawn: deep cerulean top, apricot mist & warm morning sun",
-        defaultElevationDeg = 14f,
+        subtitle = "Bright luminous dawn: radiant golden horizon, rose clouds & crisp morning sky",
+        defaultElevationDeg = 18f,
         defaultAzimuthDeg = 64f,
-        zenithR = 0.08f, zenithG = 0.29f, zenithB = 0.64f,
-        midR = 0.84f, midG = 0.50f, midB = 0.58f,
-        horizonR = 1.00f, horizonG = 0.77f, horizonB = 0.48f,
-        sunR = 1.00f, sunG = 0.90f, sunB = 0.66f,
-        cloudR = 1.00f, cloudG = 0.83f, cloudB = 0.70f,
-        groundTintR = 0.20f, groundTintG = 0.21f, groundTintB = 0.25f,
-        ambientSkyR = 0.40f, ambientSkyG = 0.58f, ambientSkyB = 0.82f,
-        ambientGndR = 0.24f, ambientGndG = 0.20f, ambientGndB = 0.18f,
-        sunIntensity = 1.36f,
-        cloudDensity = 0.54f
+        zenithR = 0.11f, zenithG = 0.42f, zenithB = 0.88f,
+        midR = 0.94f, midG = 0.58f, midB = 0.52f,
+        horizonR = 1.00f, horizonG = 0.85f, horizonB = 0.56f,
+        sunR = 1.00f, sunG = 0.94f, sunB = 0.76f,
+        cloudR = 1.00f, cloudG = 0.88f, cloudB = 0.74f,
+        groundTintR = 0.24f, groundTintG = 0.25f, groundTintB = 0.29f,
+        ambientSkyR = 0.50f, ambientSkyG = 0.68f, ambientSkyB = 0.92f,
+        ambientGndR = 0.30f, ambientGndG = 0.24f, ambientGndB = 0.20f,
+        sunIntensity = 1.72f,
+        cloudDensity = 0.50f
     ),
     DAYLIGHT(
         label = "DAYLIGHT",
@@ -274,19 +348,19 @@ enum class AtmospherePreset(
     ),
     NIGHT(
         label = "NIGHT",
-        subtitle = "Starlit midnight sky with silver moonlight & high-beam contrast",
+        subtitle = "Deep midnight sky with compact silver moon & glowing city lights",
         defaultElevationDeg = 34f,
         defaultAzimuthDeg = 200f,
-        zenithR = 0.014f, zenithG = 0.028f, zenithB = 0.085f,
-        midR = 0.040f, midG = 0.080f, midB = 0.175f,
-        horizonR = 0.09f, horizonG = 0.16f, horizonB = 0.29f,
-        sunR = 0.74f, sunG = 0.86f, sunB = 1.00f,
-        cloudR = 0.18f, cloudG = 0.26f, cloudB = 0.42f,
-        groundTintR = 0.08f, groundTintG = 0.10f, groundTintB = 0.14f,
-        ambientSkyR = 0.19f, ambientSkyG = 0.27f, ambientSkyB = 0.44f,
-        ambientGndR = 0.08f, ambientGndG = 0.09f, ambientGndB = 0.13f,
-        sunIntensity = 0.74f,
-        cloudDensity = 0.38f
+        zenithR = 0.004f, zenithG = 0.008f, zenithB = 0.026f,
+        midR = 0.011f, midG = 0.020f, midB = 0.052f,
+        horizonR = 0.022f, horizonG = 0.038f, horizonB = 0.082f,
+        sunR = 0.72f, sunG = 0.80f, sunB = 0.96f,
+        cloudR = 0.055f, cloudG = 0.082f, cloudB = 0.140f,
+        groundTintR = 0.038f, groundTintG = 0.046f, groundTintB = 0.066f,
+        ambientSkyR = 0.034f, ambientSkyG = 0.050f, ambientSkyB = 0.095f,
+        ambientGndR = 0.012f, ambientGndG = 0.015f, ambientGndB = 0.024f,
+        sunIntensity = 0.16f,
+        cloudDensity = 0.34f
     )
 }
 
@@ -442,7 +516,7 @@ enum class EnhancedGraphicsPreset(
 data class GraphicsSettings(
     // Display
     val fpsLimit: FpsLimit = FpsLimit.FPS_60,
-    val resolutionScale: ResolutionScale = ResolutionScale.NATIVE,
+    val resolutionScale: ResolutionScale = ResolutionScale.BALANCED,
     val showFps: Boolean = true,
     val compactHud: Boolean = true,
     // Graphics
@@ -473,11 +547,12 @@ data class GraphicsSettings(
     val controlSize: ControlSize = ControlSize.COMPACT,
     val invertCameraY: Boolean = false,
     val hapticsEnabled: Boolean = true,
-    // Developer / Atmosphere (Iconic Dusk as default)
+    // Developer / Atmosphere & Weather Disaster
     val atmosphere: AtmospherePreset = AtmospherePreset.DUSK,
     val sunElevationDeg: Float = AtmospherePreset.DUSK.defaultElevationDeg,
     val sunAzimuthDeg: Float = AtmospherePreset.DUSK.defaultAzimuthDeg,
     val fogDensity: Float = 1.0f,
+    val weather: WeatherDisaster = WeatherDisaster.CLEAR,
     val showDebugStats: Boolean = false
 ) {
     fun withEnhancedPreset(preset: EnhancedGraphicsPreset): GraphicsSettings = copy(

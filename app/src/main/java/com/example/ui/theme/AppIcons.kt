@@ -1871,4 +1871,53 @@ object AppIcons {
             return built
         }
 
+    private var _waterDrop: ImageVector? = null
+    val WaterDrop: ImageVector
+        get() {
+            _waterDrop?.let { return it }
+            val built = materialIcon(name = "Rounded.WaterDrop") {
+                materialPath {
+                    moveTo(12.0f, 2.0f)
+                    curveTo(12.0f, 2.0f, 5.0f, 9.15f, 5.0f, 14.2f)
+                    curveTo(5.0f, 18.08f, 8.13f, 21.2f, 12.0f, 21.2f)
+                    curveTo(15.87f, 21.2f, 19.0f, 18.08f, 19.0f, 14.2f)
+                    curveTo(19.0f, 9.15f, 12.0f, 2.0f, 12.0f, 2.0f)
+                    close()
+                    moveTo(10.75f, 17.6f)
+                    curveTo(9.1f, 17.6f, 7.8f, 16.3f, 7.8f, 14.65f)
+                    curveTo(7.8f, 14.24f, 8.14f, 13.9f, 8.55f, 13.9f)
+                    curveTo(8.96f, 13.9f, 9.3f, 14.24f, 9.3f, 14.65f)
+                    curveTo(9.3f, 15.48f, 9.97f, 16.1f, 10.75f, 16.1f)
+                    curveTo(11.16f, 16.1f, 11.5f, 16.44f, 11.5f, 16.85f)
+                    curveTo(11.5f, 17.26f, 11.16f, 17.6f, 10.75f, 17.6f)
+                    close()
+                }
+            }
+            _waterDrop = built
+            return built
+        }
+
+    private var _terrain: ImageVector? = null
+    val Terrain: ImageVector
+        get() {
+            _terrain?.let { return it }
+            val built = materialIcon(name = "Rounded.Terrain") {
+                materialPath {
+                    moveTo(14.0f, 6.0f)
+                    lineToRelative(-3.75f, 5.0f)
+                    lineToRelative(2.85f, 3.8f)
+                    lineToRelative(-1.6f, 1.2f)
+                    curveTo(9.81f, 13.75f, 7.0f, 10.0f, 7.0f, 10.0f)
+                    lineToRelative(-4.5f, 6.0f)
+                    curveTo(2.05f, 16.6f, 2.48f, 17.5f, 3.25f, 17.5f)
+                    horizontalLineToRelative(17.5f)
+                    curveToRelative(0.77f, 0f, 1.2f, -0.9f, 0.75f, -1.5f)
+                    lineTo(14.0f, 6.0f)
+                    close()
+                }
+            }
+            _terrain = built
+            return built
+        }
+
 }

@@ -19,6 +19,7 @@ import com.example.physics.ResolutionScale
 import com.example.physics.SavedWorldSummary
 import com.example.physics.ShadowQuality
 import com.example.physics.TuningParams
+import com.example.physics.WeatherDisaster
 import com.example.physics.WorldMode
 import java.io.File
 
@@ -61,10 +62,17 @@ class SettingsRepository(context: Context) {
             editor.apply()
         }
 
+        if (!prefs.getBoolean("thermal_balanced_v1_applied", false)) {
+            prefs.edit()
+                .putString("res_scale", ResolutionScale.BALANCED.name)
+                .putBoolean("thermal_balanced_v1_applied", true)
+                .apply()
+        }
+
         val atmosphere = parseEnum(prefs.getString("atmosphere", null), AtmospherePreset.DUSK)
         return GraphicsSettings(
             fpsLimit = parseEnum(prefs.getString("fps_limit", null), FpsLimit.FPS_60),
-            resolutionScale = parseEnum(prefs.getString("res_scale", null), ResolutionScale.NATIVE),
+            resolutionScale = parseEnum(prefs.getString("res_scale", null), ResolutionScale.BALANCED),
             showFps = prefs.getBoolean("show_fps", true),
             compactHud = prefs.getBoolean("compact_hud", true),
             shadowsEnabled = prefs.getBoolean("shadows_enabled", true),
@@ -96,6 +104,7 @@ class SettingsRepository(context: Context) {
             sunElevationDeg = prefs.getFloat("sun_elev", atmosphere.defaultElevationDeg),
             sunAzimuthDeg = prefs.getFloat("sun_azim", atmosphere.defaultAzimuthDeg),
             fogDensity = prefs.getFloat("fog_density", 1.0f),
+            weather = parseEnum(prefs.getString("weather_disaster", null), WeatherDisaster.CLEAR),
             showDebugStats = prefs.getBoolean("show_debug", false)
         )
     }
@@ -108,6 +117,7 @@ class SettingsRepository(context: Context) {
             .putBoolean("compact_hud", s.compactHud)
             .putBoolean("hud_compact_v2_applied", true)
             .putBoolean("dusk_aaa_defaults_v1_applied", true)
+            .putBoolean("thermal_balanced_v1_applied", true)
             .putBoolean("shadows_enabled", s.shadowsEnabled)
             .putString("shadow_quality", s.shadowQuality.name)
             .putBoolean("dynamic_lighting", s.dynamicLightingEnabled)
@@ -137,6 +147,7 @@ class SettingsRepository(context: Context) {
             .putFloat("sun_elev", s.sunElevationDeg)
             .putFloat("sun_azim", s.sunAzimuthDeg)
             .putFloat("fog_density", s.fogDensity)
+            .putString("weather_disaster", s.weather.name)
             .putBoolean("show_debug", s.showDebugStats)
             .apply()
     }

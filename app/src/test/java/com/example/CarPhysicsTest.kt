@@ -1,6 +1,8 @@
 package com.example
 
+import com.example.audio.VxvsSoundBank
 import com.example.physics.AtmospherePreset
+import com.example.physics.BuildingShape
 import com.example.physics.CameraController
 import com.example.physics.CameraMode
 import com.example.physics.CarPhysicsEngine
@@ -11,37 +13,34 @@ import com.example.physics.CharacterPhysicsEngine
 import com.example.physics.ControlInputs
 import com.example.physics.ControlSize
 import com.example.physics.CustomBuilding
-import com.example.physics.CustomGlbPlacement
 import com.example.physics.CustomWorldCodec
 import com.example.physics.CustomWorldData
 import com.example.physics.DriveMode
 import com.example.physics.EnhancedGraphicsPreset
-import com.example.physics.GlbModelParser
 import com.example.physics.GraphicsSettings
 import com.example.physics.IntersectionType
-import com.example.physics.ParsedGlbBatch
-import com.example.physics.ParsedGlbModel
 import com.example.physics.PlayerMode
 import org.junit.Assert.assertNotEquals
+import com.example.physics.ResolutionScale
 import com.example.physics.RoadNetworkGenerator
 import com.example.physics.RoadPolyline
 import com.example.physics.RoadType
 import com.example.physics.SnapKind
+import com.example.physics.TerrainBrushMode
+import com.example.physics.TerrainField
 import com.example.physics.TestBuildingPresets
 import com.example.physics.TestWorldTemplates
 import com.example.physics.TuningParams
 import com.example.physics.Vec2
 import com.example.physics.WeaponType
+import com.example.physics.WeatherDisaster
 import com.example.physics.WorldMode
 import com.example.render.WorldMeshBuilder
-import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -336,6 +335,64 @@ class CarPhysicsTest {
     }
 
     @Test
+    fun porsche930FacesForwardAndAllCarPresetsHaveCalibratedRearLights() {
+        val assetRoots = listOf(File("app/src/main/assets"), File("src/main/assets"))
+        val assetsDir = assetRoots.firstOrNull { it.exists() && it.isDirectory }
+        assertNotNull("Could not locate app/src/main/assets directory", assetsDir)
+
+        // 1. Porsche 930 must have front axle at -Z and rear axle at +Z (not inverted)
+        val p930File = File(assetsDir!!, CarPreset.PORSCHE_930_TURBO.assetPath)
+        assertTrue(p930File.exists())
+        DataInputStream(FileInputStream(p930File)).use { rawIn ->
+            val magic = ByteArray(4).also { rawIn.readFully(it) }.let { String(it, Charsets.US_ASCII) }
+            assertEquals("CAR3", magic)
+            val rest = ByteArray(9 * 4)
+            rawIn.readFully(rest)
+            val bb = ByteBuffer.wrap(rest).order(ByteOrder.LITTLE_ENDIAN)
+            bb.float // frontHubX
+            bb.float // frontHubY
+            val frontHubZ = bb.float
+            bb.float // frontRadius
+            bb.float // rearHubX
+            bb.float // rearHubY
+            val rearHubZ = bb.float
+            assertTrue("Porsche 930 frontHubZ must be negative (-Z forward), got $frontHubZ", frontHubZ < -0.9f)
+            assertTrue("Porsche 930 rearHubZ must be positive (+Z rear), got $rearHubZ", rearHubZ > 0.9f)
+        }
+
+        // 2. All 5 newly added cars must emit calibrated +Z rear tail & brake light triangles
+        val newPresets = listOf(
+            CarPreset.BUGATTI_EB110,
+            CarPreset.PORSCHE_930_TURBO,
+            CarPreset.PORSCHE_CARRERA_4S,
+            CarPreset.FERRARI_550_BARCHETTA,
+            CarPreset.JIOTTO_CASPITA
+        )
+        for (preset in newPresets) {
+            val tail = com.example.render.CarTaillightFactory.buildForPreset(preset)
+            assertTrue("${preset.name} must build running tail lights", tail.runningLights.vertexCount >= 6)
+            assertTrue("${preset.name} must build brake lights", tail.brakeLights.vertexCount >= 6)
+            assertEquals(0, tail.runningLights.vertexCount % 3)
+            assertEquals(0, tail.brakeLights.vertexCount % 3)
+
+            // Verify every vertex sits at the rear (+Z > 1.5m) with rear-facing normal (+Z > 0.5)
+            for (bufMesh in listOf(tail.runningLights, tail.brakeLights)) {
+                bufMesh.buffer.position(0)
+                for (v in 0 until bufMesh.vertexCount) {
+                    bufMesh.buffer.get() // x
+                    bufMesh.buffer.get() // y
+                    val z = bufMesh.buffer.get()
+                    bufMesh.buffer.get() // nx
+                    bufMesh.buffer.get() // ny
+                    val nz = bufMesh.buffer.get()
+                    assertTrue("${preset.name} taillight vertex Z must be at rear ($z)", z > 1.5f)
+                    assertTrue("${preset.name} taillight normal must face rear ($nz)", nz > 0.5f)
+                }
+            }
+        }
+    }
+
+    @Test
     fun freeOrbitFollowsCarAtExactFixedAngleAndPivotDuringMotion() {
         val car = CarPhysicsEngine()
         val trevor = CharacterPhysicsEngine()
@@ -529,11 +586,13 @@ class CarPhysicsTest {
         assertEquals(IntersectionType.FOUR_WAY, obliqueIntersections[0].type)
         assertEquals("4-way crossing must store 4 outward arm angles", 4, obliqueIntersections[0].armAnglesRad.size)
 
-        // Connected 2-arm corner continuation must NOT create a 3-way/4-way stop junction
+        // Connected 2-arm corner continuation creates a seamless corner join hub WITHOUT crosswalks
         val leg1 = RoadPolyline(id = 3L, points = listOf(Vec2(-30f, 0f), Vec2(0f, 0f)))
         val leg2 = RoadPolyline(id = 4L, points = listOf(Vec2(0f, 0f), Vec2(0f, -30f)))
         val cornerIntersections = RoadNetworkGenerator.detectIntersections(listOf(leg1, leg2))
-        assertTrue("2-arm endpoint continuation should not create a stop junction", cornerIntersections.isEmpty())
+        assertEquals("2-arm endpoint corner should create 1 seamless corner hub", 1, cornerIntersections.size)
+        assertEquals(IntersectionType.TWO_WAY_BEND, cornerIntersections[0].type)
+        assertFalse("2-arm corner hub must not emit crosswalks", cornerIntersections[0].hasCrosswalkArms)
     }
 
     @Test
@@ -541,14 +600,14 @@ class CarPhysicsTest {
         val mainAve = RoadPolyline(
             id = 1L,
             points = listOf(Vec2(-60f, 0f), Vec2(60f, 0f)),
-            width = RoadType.FOUR_LANE.widthMeters,
-            roadType = RoadType.FOUR_LANE
+            width = RoadType.HIGHWAY.widthMeters,
+            roadType = RoadType.HIGHWAY
         )
         val crossSt = RoadPolyline(
             id = 2L,
             points = listOf(Vec2(0f, -50f), Vec2(0f, 50f)),
-            width = RoadType.TWO_LANE.widthMeters,
-            roadType = RoadType.TWO_LANE
+            width = RoadType.NORMAL.widthMeters,
+            roadType = RoadType.NORMAL
         )
 
         // 1. Snapping: NODE vs SEGMENT vs GRID
@@ -587,7 +646,7 @@ class CarPhysicsTest {
             roads = listOf(mainAve)
         )
         assertTrue("Building should snap roadside", roadside.snappedToRoad)
-        val expectedOffset = RoadType.FOUR_LANE.widthMeters * 0.5f + 1.35f + 5f
+        val expectedOffset = RoadType.HIGHWAY.widthMeters * 0.5f + 1.35f + 5f
         assertEquals(expectedOffset, abs(roadside.z), 0.1f)
 
         // 5. Road hit test + RoadType serialization round-trip
@@ -599,22 +658,22 @@ class CarPhysicsTest {
         val world = CustomWorldData(roads = listOf(mainAve, crossSt), intersections = intersections)
         val encoded = CustomWorldCodec.encodeWorldFile("CitiesTest", world)
         val decoded = CustomWorldCodec.decodeWorldFile(encoded).getOrThrow()
-        assertEquals(RoadType.FOUR_LANE, decoded.world.roads[0].roadType)
-        assertEquals(RoadType.TWO_LANE, decoded.world.roads[1].roadType)
+        assertEquals(RoadType.HIGHWAY, decoded.world.roads[0].roadType)
+        assertEquals(RoadType.NORMAL, decoded.world.roads[1].roadType)
 
         // 6. Mesh builder trims crossing roads cleanly & separates VBO batches by RoadType
         val meshes = WorldMeshBuilder.buildWorldMeshes(world)
-        assertTrue("4-lane mesh should have vertices", (meshes.roadVertsByType[RoadType.FOUR_LANE]?.size ?: 0) > 0)
-        assertTrue("2-lane mesh should have vertices", (meshes.roadVertsByType[RoadType.TWO_LANE]?.size ?: 0) > 0)
+        assertTrue("Highway mesh should have vertices", (meshes.roadVertsByType[RoadType.HIGHWAY]?.size ?: 0) > 0)
+        assertTrue("Normal road mesh should have vertices", (meshes.roadVertsByType[RoadType.NORMAL]?.size ?: 0) > 0)
         assertTrue("Junction plaza mesh should have vertices", meshes.junctionPlazaVerts.isNotEmpty())
         assertTrue("Junction crosswalk arms mesh should have vertices", meshes.junctionArmVerts.isNotEmpty())
 
-        // 7. Car rides on 0.14m raised road deck when driving over custom road
+        // 7. Car rides smoothly on flush 0.025m road deck when driving over custom road
         val car = CarPhysicsEngine()
         car.setWorldState(WorldMode.CUSTOM_WORLD, world)
         car.resetCar(spawnX = 20f, spawnZ = 0f, spawnYaw = 0f)
-        assertEquals(0.14f, car.groundHeightUnderCar, 0.005f)
-        assertEquals(0.14f, car.y, 0.005f)
+        assertEquals(WorldMeshBuilder.ROAD_DECK_Y, car.groundHeightUnderCar, 0.005f)
+        assertEquals(WorldMeshBuilder.ROAD_DECK_Y, car.y, 0.005f)
     }
 
     @Test
@@ -774,265 +833,6 @@ class CarPhysicsTest {
     }
 
     @Test
-    fun glbParserHandlesStandaloneGlbAndZipWithExternalPngTexturesAndCollision() {
-        val fakePng = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
-        )
-
-        // Build BIN chunk: 3 positions (4x3 float), 3 uvs (3x2 float), 3 indices (3 ushort = 6 bytes + 2 pad)
-        val binBuf = ByteBuffer.allocate(36 + 24 + 8 + fakePng.size).order(ByteOrder.LITTLE_ENDIAN)
-        // Triangle spanning X:[2,6], Y:[5,9], Z:[0,0] with node translation [0, 0, 10]
-        val pos = floatArrayOf(2f, 5f, 0f, 6f, 5f, 0f, 4f, 9f, 0f)
-        pos.forEach { binBuf.putFloat(it) }
-        val uvs = floatArrayOf(0f, 0f, 1f, 0f, 0.5f, 1f)
-        uvs.forEach { binBuf.putFloat(it) }
-        val idx = shortArrayOf(0, 1, 2)
-        idx.forEach { binBuf.putShort(it) }
-        binBuf.putShort(0) // align 4 bytes
-        val pngOffset = binBuf.position()
-        binBuf.put(fakePng)
-        val binBytes = binBuf.array()
-
-        // 1. Standalone GLB with embedded image bufferView
-        val embeddedJson = """
-            {
-              "asset": {"version": "2.0"},
-              "scene": 0,
-              "scenes": [{"nodes": [0]}],
-              "nodes": [{"mesh": 0, "translation": [0.0, 0.0, 10.0]}],
-              "buffers": [{"byteLength": ${binBytes.size}}],
-              "bufferViews": [
-                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
-                {"buffer": 0, "byteOffset": 36, "byteLength": 24},
-                {"buffer": 0, "byteOffset": 60, "byteLength": 6},
-                {"buffer": 0, "byteOffset": $pngOffset, "byteLength": ${fakePng.size}}
-              ],
-              "accessors": [
-                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
-                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"},
-                {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"}
-              ],
-              "images": [{"bufferView": 3, "mimeType": "image/png"}],
-              "textures": [{"source": 0}],
-              "materials": [{
-                "name": "Facade",
-                "pbrMetallicRoughness": {
-                  "baseColorFactor": [1.0, 0.9, 0.8, 1.0],
-                  "baseColorTexture": {"index": 0}
-                }
-              }],
-              "meshes": [{
-                "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]
-              }]
-            }
-        """.trimIndent()
-
-        val standaloneGlb = buildGlbBytes(embeddedJson, binBytes)
-        val parsedGlb = GlbModelParser.parsePackage(standaloneGlb, "tower_test.glb").getOrThrow()
-        assertEquals("tower_test", parsedGlb.name)
-        assertEquals(1, parsedGlb.totalTriangles)
-        assertEquals(1, parsedGlb.textures.size)
-        assertEquals(4.0f, parsedGlb.baseWidth, 0.05f)
-        assertEquals(4.0f, parsedGlb.baseHeight, 0.05f)
-        assertEquals(0, parsedGlb.batches[0].textureIndex)
-
-        // Verify vertices grounded to minY == 0
-        var minY = Float.POSITIVE_INFINITY
-        for (v in 0 until parsedGlb.batches[0].vertexCount) {
-            val y = parsedGlb.batches[0].vertices[v * 8 + 1]
-            if (y < minY) minY = y
-        }
-        assertEquals("GLB base must be grounded at y=0", 0f, minY, 0.001f)
-
-        // 2. ZIP archive containing GLB + external PNG in nested folder
-        val externalJson = embeddedJson.replace(
-            "\"images\": [{\"bufferView\": 3, \"mimeType\": \"image/png\"}]",
-            "\"images\": [{\"uri\": \"textures/albedo_wall.png\"}]"
-        )
-        val glbForZip = buildGlbBytes(externalJson, binBytes)
-        val zipOut = ByteArrayOutputStream()
-        ZipOutputStream(zipOut).use { zos ->
-            zos.putNextEntry(ZipEntry("custom_asset/building.glb"))
-            zos.write(glbForZip)
-            zos.closeEntry()
-            zos.putNextEntry(ZipEntry("custom_asset/textures/albedo_wall.png"))
-            zos.write(fakePng)
-            zos.closeEntry()
-        }
-        val parsedZip = GlbModelParser.parsePackage(zipOut.toByteArray(), "arch_pack.zip").getOrThrow()
-        assertEquals("building", parsedZip.name)
-        assertEquals(1, parsedZip.textures.size)
-        assertEquals(fakePng.toList(), parsedZip.textures[0].bytes.toList())
-        assertEquals(0, parsedZip.batches[0].textureIndex)
-
-        // 3. CustomWorldCodec round-trip & vehicle collision with CustomGlbPlacement
-        val placement = CustomGlbPlacement(
-            id = 55L,
-            modelId = "glb_123_tower",
-            label = parsedZip.name,
-            x = 0f,
-            z = -12f,
-            scale = 2.0f,
-            yawRad = 0f,
-            baseWidth = parsedZip.baseWidth,
-            baseLength = 4.0f,
-            baseHeight = parsedZip.baseHeight
-        )
-        val worldData = CustomWorldData(customModels = listOf(placement))
-        val encoded = CustomWorldCodec.encodeWorldFile("GLB City", worldData)
-        val decoded = CustomWorldCodec.decodeWorldFile(encoded).getOrThrow()
-        assertEquals(1, decoded.world.customModels.size)
-        assertEquals("glb_123_tower", decoded.world.customModels[0].modelId)
-        assertEquals(2.0f, decoded.world.customModels[0].scale, 0.001f)
-        assertNotNull(RoadNetworkGenerator.hitTestGlbPlacement(Vec2(0f, -12f), decoded.world.customModels))
-
-        val car = CarPhysicsEngine()
-        car.setWorldState(WorldMode.CUSTOM_WORLD, decoded.world)
-        for (i in 0 until 150) {
-            car.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, TuningParams())
-        }
-        assertTrue("Car must collide with placed GLB model (z=${car.z})", car.z > -9.5f)
-    }
-
-    @Test
-    fun fullMapGlbFilePreservesMeterScaleChunksAndAllowsFreeDriving() {
-        val fakePng = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52
-        )
-
-        // Build a large-scale (250m x 250m) >65,000-vertex mesh to verify:
-        // 1) FileChannel disk parsing & texture spill to extractDir
-        // 2) 1:1 real-world meter scale preservation (no miniaturization)
-        // 3) Remapped indexed chunking for >65k vertex primitives
-        val vertCount = 66000
-        val posBytes = vertCount * 12
-        val uvBytes = vertCount * 8
-        val indexCount = 6 // 2 big ground triangles covering [-125, 125] x [-125, 125]
-        val idxBytes = indexCount * 4 // UNSIGNED_INT (5125)
-        val totalBin = posBytes + uvBytes + idxBytes + fakePng.size
-        val binBuf = ByteBuffer.allocate(totalBin).order(ByteOrder.LITTLE_ENDIAN)
-
-        for (i in 0 until vertCount) {
-            val x = when (i) {
-                0, 2 -> -125f
-                1, 3 -> 125f
-                else -> (i % 100).toFloat()
-            }
-            val z = when (i) {
-                0, 1 -> -125f
-                2, 3 -> 125f
-                else -> -10f
-            }
-            binBuf.putFloat(x)
-            binBuf.putFloat(0f)
-            binBuf.putFloat(z)
-        }
-        for (i in 0 until vertCount) {
-            binBuf.putFloat(0f)
-            binBuf.putFloat(0f)
-        }
-        val idxOffset = posBytes + uvBytes
-        binBuf.putInt(0); binBuf.putInt(1); binBuf.putInt(2)
-        binBuf.putInt(1); binBuf.putInt(3); binBuf.putInt(2)
-        val pngOffset = idxOffset + idxBytes
-        binBuf.put(fakePng)
-        val binBytes = binBuf.array()
-
-        val json = """
-            {
-              "asset": {"version": "2.0"},
-              "scene": 0,
-              "scenes": [{"nodes": [0]}],
-              "nodes": [{"mesh": 0}],
-              "buffers": [{"byteLength": ${binBytes.size}}],
-              "bufferViews": [
-                {"buffer": 0, "byteOffset": 0, "byteLength": $posBytes},
-                {"buffer": 0, "byteOffset": $posBytes, "byteLength": $uvBytes},
-                {"buffer": 0, "byteOffset": $idxOffset, "byteLength": $idxBytes},
-                {"buffer": 0, "byteOffset": $pngOffset, "byteLength": ${fakePng.size}}
-              ],
-              "accessors": [
-                {"bufferView": 0, "componentType": 5126, "count": $vertCount, "type": "VEC3"},
-                {"bufferView": 1, "componentType": 5126, "count": $vertCount, "type": "VEC2"},
-                {"bufferView": 2, "componentType": 5125, "count": $indexCount, "type": "SCALAR"}
-              ],
-              "images": [{"bufferView": 3, "mimeType": "image/png"}],
-              "textures": [{"source": 0}],
-              "materials": [{
-                "name": "CityGround",
-                "pbrMetallicRoughness": {
-                  "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                  "baseColorTexture": {"index": 0}
-                }
-              }],
-              "meshes": [{
-                "primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "indices": 2, "material": 0}]
-              }]
-            }
-        """.trimIndent()
-
-        val tmpRoot = java.nio.file.Files.createTempDirectory("full_map_glb_test").toFile()
-        try {
-            val glbFile = File(tmpRoot, "city_map.glb")
-            glbFile.writeBytes(buildGlbBytes(json, binBytes))
-            val extractDir = File(tmpRoot, "extract_glb")
-
-            val parsed = GlbModelParser.parsePackageFile(glbFile, extractDir, "city_map.glb").getOrThrow()
-            assertEquals(1.0f, parsed.autoScaleApplied, 0.001f)
-            assertEquals(250f, parsed.baseWidth, 0.5f)
-            assertEquals(250f, parsed.baseLength, 0.5f)
-            assertTrue("Expected at least 1 batch", parsed.batches.isNotEmpty())
-            assertTrue("Expected remapped indexed batch", parsed.batches.first().indices != null)
-            assertEquals(1, parsed.textures.size)
-            assertNotNull("Embedded texture should spill to extractDir", parsed.textures[0].file)
-            assertTrue(parsed.textures[0].file!!.exists())
-
-            // Also verify disk-backed ZIP extraction
-            val zipFile = File(tmpRoot, "city_map.zip")
-            java.util.zip.ZipOutputStream(zipFile.outputStream()).use { zos ->
-                zos.putNextEntry(java.util.zip.ZipEntry("world/city_map.glb"))
-                zos.write(glbFile.readBytes())
-                zos.closeEntry()
-            }
-            val zipExtractDir = File(tmpRoot, "extract_zip")
-            val parsedFromZip = GlbModelParser.parsePackageFile(zipFile, zipExtractDir, "city_map.zip").getOrThrow()
-            assertEquals(250f, parsedFromZip.baseWidth, 0.5f)
-
-            // Driveable full-map placement (solidCollision = false) must encode col=false and emit 0 barriers
-            val mapPlacement = CustomGlbPlacement(
-                id = 99L,
-                modelId = "glb_full_city",
-                label = parsed.name,
-                x = 0f,
-                z = 0f,
-                scale = 1.0f,
-                yawRad = 0f,
-                baseWidth = parsed.baseWidth,
-                baseLength = parsed.baseLength,
-                baseHeight = parsed.baseHeight,
-                solidCollision = false
-            )
-            val worldData = CustomWorldData(customModels = listOf(mapPlacement))
-            assertTrue("Driveable map placement must emit no blocking barriers", worldData.toBarriers().isEmpty())
-
-            val encoded = CustomWorldCodec.encodeWorldFile("Full City", worldData)
-            val decoded = CustomWorldCodec.decodeWorldFile(encoded).getOrThrow()
-            assertFalse(decoded.world.customModels[0].solidCollision)
-
-            val car = CarPhysicsEngine()
-            car.setWorldState(WorldMode.CUSTOM_WORLD, decoded.world)
-            for (i in 0 until 180) {
-                car.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, TuningParams())
-            }
-            assertTrue("Car must drive freely across full-map GLB (z=${car.z})", car.z < -20f)
-        } finally {
-            tmpRoot.deleteRecursively()
-        }
-    }
-
-    @Test
     fun `unarmed character never plays rifle STOP_WALK or HIT_REACTION animations`() {
         val car = CarPhysicsEngine()
         val charEngine = CharacterPhysicsEngine()
@@ -1077,119 +877,518 @@ class CarPhysicsTest {
     }
 
     @Test
-    fun `glb ground offset, custom spawn, large scale, and elevated GLB surface driving`() {
-        // 1. CustomWorldCodec round-trip with custom spawn, offsetY, huge building, and 50x GLB scale
-        val bigWorld = CustomWorldData(
-            buildings = listOf(
-                CustomBuilding(id = 1L, x = 1800f, z = -2200f, width = 140f, length = 140f, height = 220f)
-            ),
-            customModels = listOf(
-                CustomGlbPlacement(
-                    id = 42L,
-                    modelId = "mega_city",
-                    label = "Mega City",
-                    x = 120f,
-                    z = -240f,
-                    scale = 50f,
-                    yawRad = 0.5f,
-                    baseWidth = 40f,
-                    baseLength = 40f,
-                    baseHeight = 12f,
-                    solidCollision = false,
-                    offsetY = -14.5f,
-                    suggestedOffsetY = -14.5f
-                )
-            ),
-            carSpawnX = 420f,
-            carSpawnZ = -680f,
-            carSpawnYaw = 1.25f
+    fun customRoadTransitionStaysSmoothWithoutVerticalBounce() {
+        val road = RoadPolyline(
+            id = 1L,
+            points = listOf(Vec2(0f, -20f), Vec2(0f, -140f)),
+            width = RoadType.HIGHWAY.widthMeters,
+            roadType = RoadType.HIGHWAY
         )
-        val encoded = CustomWorldCodec.encodeWorldFile("Mega Map", bigWorld)
-        val decoded = CustomWorldCodec.decodeWorldFile(encoded).getOrThrow().world
-        assertEquals(420f, decoded.carSpawnX, 0.01f)
-        assertEquals(-680f, decoded.carSpawnZ, 0.01f)
-        assertEquals(1.25f, decoded.carSpawnYaw, 0.001f)
-        assertEquals(140f, decoded.buildings[0].width, 0.01f)
-        assertEquals(220f, decoded.buildings[0].height, 0.01f)
-        assertEquals(50f, decoded.customModels[0].scale, 0.01f)
-        assertEquals(-14.5f, decoded.customModels[0].offsetY, 0.01f)
-        assertEquals(-14.5f, decoded.customModels[0].suggestedOffsetY, 0.01f)
-
-        // 2. Driveable GLB surface collider at elevated deck (+4.0m) + custom spawn placement
-        val deckVerts = floatArrayOf(
-            -50f, 0f, -50f, 0f, 1f, 0f, 0f, 0f,
-             50f, 0f, -50f, 0f, 1f, 0f, 1f, 0f,
-             50f, 0f,  50f, 0f, 1f, 0f, 1f, 1f,
-            -50f, 0f,  50f, 0f, 1f, 0f, 0f, 1f
-        )
-        val deckIndices = shortArrayOf(0, 2, 1, 0, 3, 2)
-        val parsedDeck = ParsedGlbModel(
-            name = "Elevated Deck",
-            baseWidth = 100f,
-            baseLength = 100f,
-            baseHeight = 1f,
-            autoScaleApplied = 1f,
-            totalVertices = 4,
-            totalTriangles = 2,
-            textures = emptyList(),
-            batches = listOf(ParsedGlbBatch(name = "deck", vertices = deckVerts, indices = deckIndices, isDoubleSided = true)),
-            suggestedOffsetY = 0f
-        )
-        val elevatedPlacement = CustomGlbPlacement(
-            id = 77L,
-            modelId = "deck_model",
-            label = "Elevated Deck",
-            x = 0f,
-            z = 0f,
-            scale = 1f,
-            yawRad = 0f,
-            baseWidth = 100f,
-            baseLength = 100f,
-            baseHeight = 1f,
-            solidCollision = false,
-            offsetY = 4.0f
-        )
+        val world = CustomWorldData(roads = listOf(road))
         val car = CarPhysicsEngine()
-        car.registerGlbCollider("deck_model", parsedDeck)
-        val deckWorld = CustomWorldData(
-            customModels = listOf(elevatedPlacement),
-            carSpawnX = 12f,
-            carSpawnZ = 18f,
-            carSpawnYaw = 0f
-        )
-        car.setWorldState(WorldMode.CUSTOM_WORLD, deckWorld)
-        car.resetCar(deckWorld.carSpawnX, deckWorld.carSpawnZ, deckWorld.carSpawnYaw)
-        assertEquals(12f, car.x, 0.01f)
-        assertEquals(18f, car.z, 0.01f)
-        assertTrue("Car must spawn on top of 4m GLB deck (y=${car.y})", car.y >= 3.9f)
+        car.setWorldState(WorldMode.CUSTOM_WORLD, world)
+        car.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
 
-        for (i in 0 until 90) {
-            car.step(1f / 60f, ControlInputs(throttle = 0.8f), DriveMode.TRACK, TuningParams())
+        val flatCar = CarPhysicsEngine()
+        flatCar.setWorldState(WorldMode.CUSTOM_WORLD, CustomWorldData())
+        flatCar.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+
+        val tuning = TuningParams()
+        val gas = ControlInputs(throttle = 1f)
+        var maxAbsVy = 0f
+        var maxPitchDelta = 0f
+        var enteredRoad = false
+
+        for (i in 0 until 210) {
+            car.step(1f / 60f, gas, DriveMode.TRACK, tuning)
+            flatCar.step(1f / 60f, gas, DriveMode.TRACK, tuning)
+            if (car.z in -130f..-22f) {
+                enteredRoad = true
+                assertFalse("Car must not go airborne when entering custom road", car.isAirborne)
+                assertEquals(WorldMeshBuilder.ROAD_DECK_Y, car.groundHeightUnderCar, 0.005f)
+            }
+            if (abs(car.vy) > maxAbsVy) maxAbsVy = abs(car.vy)
+            val pitchDelta = abs(car.pitchRad - flatCar.pitchRad)
+            if (pitchDelta > maxPitchDelta) maxPitchDelta = pitchDelta
         }
-        assertTrue("Car must remain on 4m GLB deck while driving (y=${car.y})", car.y >= 3.9f)
-        assertTrue("Car must move forward across GLB deck (z=${car.z})", car.z < 14f)
+
+        assertTrue("Car should drive well past road entry", enteredRoad && car.z < -45f)
+        assertTrue("Vertical velocity must remain jitter-free on road entry (maxAbsVy=$maxAbsVy)", maxAbsVy < 0.05f)
+        assertTrue("Road entry must add zero pitch bump vs flat ground (maxPitchDelta=$maxPitchDelta)", maxPitchDelta < 0.002f)
     }
 
-    private fun buildGlbBytes(json: String, bin: ByteArray): ByteArray {
-        val rawJson = json.toByteArray(Charsets.UTF_8)
-        val jsonPad = (4 - (rawJson.size % 4)) % 4
-        val paddedJsonLen = rawJson.size + jsonPad
-        val binPad = (4 - (bin.size % 4)) % 4
-        val paddedBinLen = bin.size + binPad
+    @Test
+    fun allFiveRoadTypesAndLegacySerializationAndMudNoCurbMesh() {
+        assertEquals(5, RoadType.entries.size)
+        val mud = RoadPolyline(id = 1L, points = listOf(Vec2(-40f, 0f), Vec2(40f, 0f)), width = RoadType.MUD.widthMeters, roadType = RoadType.MUD)
+        val normal = RoadPolyline(id = 2L, points = listOf(Vec2(0f, -35f), Vec2(0f, 35f)), width = RoadType.NORMAL.widthMeters, roadType = RoadType.NORMAL)
+        val pitch = RoadPolyline(id = 3L, points = listOf(Vec2(-40f, 25f), Vec2(40f, 25f)), width = RoadType.PITCH.widthMeters, roadType = RoadType.PITCH)
+        val hwy = RoadPolyline(id = 4L, points = listOf(Vec2(-40f, -25f), Vec2(40f, -25f)), width = RoadType.HIGHWAY.widthMeters, roadType = RoadType.HIGHWAY)
+        val nat = RoadPolyline(id = 5L, points = listOf(Vec2(30f, -45f), Vec2(30f, 45f)), width = RoadType.NATIONAL_WAY.widthMeters, roadType = RoadType.NATIONAL_WAY)
 
-        val totalLen = 12 + 8 + paddedJsonLen + 8 + paddedBinLen
-        val out = ByteBuffer.allocate(totalLen).order(ByteOrder.LITTLE_ENDIAN)
-        out.putInt(0x46546C67) // "glTF"
-        out.putInt(2)
-        out.putInt(totalLen)
-        out.putInt(paddedJsonLen)
-        out.putInt(0x4E4F534A) // "JSON"
-        out.put(rawJson)
-        repeat(jsonPad) { out.put(0x20.toByte()) }
-        out.putInt(paddedBinLen)
-        out.putInt(0x004E4942) // "BIN\0"
-        out.put(bin)
-        repeat(binPad) { out.put(0.toByte()) }
-        return out.array()
+        val mudOnlyWorld = CustomWorldData(
+            roads = listOf(
+                mud,
+                RoadPolyline(id = 6L, points = listOf(Vec2(0f, -30f), Vec2(0f, 30f)), width = RoadType.MUD.widthMeters, roadType = RoadType.MUD)
+            ),
+            intersections = RoadNetworkGenerator.detectIntersections(
+                listOf(
+                    mud,
+                    RoadPolyline(id = 6L, points = listOf(Vec2(0f, -30f), Vec2(0f, 30f)), width = RoadType.MUD.widthMeters, roadType = RoadType.MUD)
+                )
+            )
+        )
+        assertEquals(1, mudOnlyWorld.intersections.size)
+        assertTrue("Mud-only intersection must be unpaved", mudOnlyWorld.intersections[0].isUnpaved)
+        assertFalse("Mud intersection must have no crosswalks", mudOnlyWorld.intersections[0].hasCrosswalkArms)
+
+        val mudMeshes = WorldMeshBuilder.buildWorldMeshes(mudOnlyWorld)
+        assertTrue("Mud hub must emit mudJunctionPlazaVerts", mudMeshes.mudJunctionPlazaVerts.isNotEmpty())
+        assertTrue("Mud-only hub must emit no paved junctionPlazaVerts", mudMeshes.junctionPlazaVerts.isEmpty())
+        assertTrue("Mud road segment should have deck-only triangles (no raised curbs)", (mudMeshes.roadVertsByType[RoadType.MUD]?.size ?: 0) > 0)
+
+        // Verify all 5 RoadTypes round-trip + legacy migration
+        val allTypesWorld = CustomWorldData(roads = listOf(mud, normal, pitch, hwy, nat))
+        val encoded = CustomWorldCodec.encodeWorldFile("All5", allTypesWorld)
+        val decoded = CustomWorldCodec.decodeWorldFile(encoded).getOrThrow().world
+        assertEquals(listOf(RoadType.MUD, RoadType.NORMAL, RoadType.PITCH, RoadType.HIGHWAY, RoadType.NATIONAL_WAY), decoded.roads.map { it.roadType })
+
+        val legacyJson = encoded
+            .replace("\"MUD\"", "\"ALLEY\"")
+            .replace("\"NORMAL\"", "\"TWO_LANE\"")
+            .replace("\"HIGHWAY\"", "\"FOUR_LANE\"")
+        val migrated = CustomWorldCodec.decodeWorldFile(legacyJson).getOrThrow().world
+        assertEquals(RoadType.MUD, migrated.roads[0].roadType)
+        assertEquals(RoadType.NORMAL, migrated.roads[1].roadType)
+        assertEquals(RoadType.HIGHWAY, migrated.roads[3].roadType)
+    }
+
+    @Test
+    fun magneticSectionAnchorAndTwoArmCornerMixedWidthTrimming() {
+        val nat = RoadPolyline(
+            id = 10L,
+            points = listOf(Vec2(-50f, 0f), Vec2(50f, 0f)),
+            width = RoadType.NATIONAL_WAY.widthMeters,
+            roadType = RoadType.NATIONAL_WAY
+        )
+        val branch = RoadPolyline(
+            id = 11L,
+            points = listOf(Vec2(0f, 0f), Vec2(0f, -45f)),
+            width = RoadType.NORMAL.widthMeters,
+            roadType = RoadType.NORMAL
+        )
+
+        // Magnetic anchor snaps cleanly to endpoint node or interior centerline section
+        val endAnchor = RoadNetworkGenerator.findMagneticSectionAnchor(Vec2(48f, 3f), listOf(nat))
+        assertNotNull(endAnchor)
+        assertEquals(SnapKind.NODE, endAnchor!!.kind)
+        assertEquals(50f, endAnchor.point.x, 0.01f)
+        assertEquals(10L, endAnchor.roadId)
+
+        val midAnchor = RoadNetworkGenerator.findMagneticSectionAnchor(Vec2(-12f, 4f), listOf(nat))
+        assertNotNull(midAnchor)
+        assertEquals(SnapKind.SEGMENT, midAnchor!!.kind)
+        assertEquals(-12f, midAnchor.point.x, 0.01f)
+        assertEquals(0f, midAnchor.point.z, 0.01f)
+
+        // T-junction between wide National Way (17.5m) & Normal Road (8.5m) produces directional armTrimDistances
+        val inters = RoadNetworkGenerator.detectIntersections(listOf(nat, branch))
+        assertEquals(1, inters.size)
+        val t = inters[0]
+        assertEquals(IntersectionType.THREE_WAY, t.type)
+        assertEquals(t.armAnglesRad.size, t.armTrimDistances.size)
+        val minTrim = t.armTrimDistances.minOrNull() ?: 0f
+        val maxTrim = t.armTrimDistances.maxOrNull() ?: 0f
+        assertTrue("Wide crossroad must push perpendicular arm trim further out than main road ($maxTrim vs $minTrim)", maxTrim > minTrim)
+
+        val meshes = WorldMeshBuilder.buildWorldMeshes(CustomWorldData(roads = listOf(nat, branch), intersections = inters))
+        assertTrue("Mixed-width T junction must emit smooth paved hub polygon", meshes.junctionPlazaVerts.isNotEmpty())
+    }
+
+    @Test
+    fun allBuildingShapesProduceValidNormalizedMeshesAndDriveUnderPiers() {
+        val meshes = WorldMeshBuilder.buildBuildingShapeMeshes()
+        assertEquals(BuildingShape.entries.size, meshes.size)
+        assertEquals(14, BuildingShape.entries.size)
+
+        val presetNames = TestBuildingPresets.all.map { it.name }.toSet()
+        assertTrue(presetNames.contains("Twin Towers"))
+        assertTrue(presetNames.contains("Modern Garage"))
+        assertTrue(presetNames.contains("Modern House"))
+        assertTrue(presetNames.contains("Modern Flat"))
+        assertTrue(presetNames.contains("Gravity Spire"))
+        assertTrue(presetNames.contains("Helix Tower"))
+        assertFalse("Old Garage preset must be removed", presetNames.contains("Garage"))
+        assertFalse("Old Warehouse preset must be removed", presetNames.contains("Warehouse"))
+
+        for (shape in BuildingShape.entries) {
+            val verts = meshes[shape]
+            assertNotNull("Missing mesh for $shape", verts)
+            assertTrue("$shape mesh must have >= 12 triangles", verts!!.size >= 36 * 8)
+            assertEquals("$shape floats must divide cleanly by 8 (stride)", 0, verts.size % 8)
+            val vertCount = verts.size / 8
+            assertEquals("$shape vertex count must divide cleanly by 3 (triangles)", 0, vertCount % 3)
+
+            for (v in 0 until vertCount) {
+                val x = verts[v * 8]
+                val y = verts[v * 8 + 1]
+                val z = verts[v * 8 + 2]
+                assertTrue("$shape x out of [-1.01,1.01]: $x", x in -1.01f..1.01f)
+                assertTrue("$shape y out of [-0.01,1.01]: $y", y in -0.01f..1.01f)
+                assertTrue("$shape z out of [-1.01,1.01]: $z", z in -1.01f..1.01f)
+            }
+        }
+
+        // Drive-under structures must place 2 side pier barriers & let car drive cleanly straight through center
+        for (driveUnderShape in listOf(BuildingShape.HIGHWAY_GANTRY, BuildingShape.FUEL_CANOPY, BuildingShape.HOLO_PORTAL)) {
+            val gate = CustomBuilding(
+                id = 500L + driveUnderShape.ordinal,
+                x = 0f,
+                z = -20f,
+                width = 18f,
+                length = 4.5f,
+                height = 9.0f,
+                yawRad = 0f,
+                label = driveUnderShape.label,
+                shape = driveUnderShape
+            )
+            val barriers = gate.toBarriers()
+            assertEquals("$driveUnderShape must emit 2 left/right pier barriers", 2, barriers.size)
+            assertTrue("$driveUnderShape left pier should sit near -X edge", barriers[0].x < -6f)
+            assertTrue("$driveUnderShape right pier should sit near +X edge", barriers[1].x > 6f)
+        }
+
+        val gantry = CustomBuilding(
+            id = 500L,
+            x = 0f,
+            z = -20f,
+            width = 18f,
+            length = 3.6f,
+            height = 8.4f,
+            yawRad = 0f,
+            label = "Smart Gantry",
+            shape = BuildingShape.HIGHWAY_GANTRY
+        )
+        val car = CarPhysicsEngine()
+        car.setWorldState(WorldMode.CUSTOM_WORLD, CustomWorldData(buildings = listOf(gantry)))
+        car.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+        val tuning = TuningParams()
+        for (i in 0 until 140) {
+            car.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, tuning)
+        }
+        assertTrue("Car must drive straight underneath Smart Gantry without stopping (z=${car.z})", car.z < -30f)
+    }
+
+    @Test
+    fun weatherDisasterReducesCorneringGripAndSpawnsWaterSprayMist() {
+        val tuning = TuningParams()
+        val dryCar = CarPhysicsEngine()
+        dryCar.setWeatherState(WeatherDisaster.CLEAR)
+        dryCar.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+
+        val stormCar = CarPhysicsEngine()
+        stormCar.setWeatherState(WeatherDisaster.THUNDERSTORM)
+        stormCar.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+
+        val launch = ControlInputs(throttle = 1f)
+        for (i in 0 until 150) {
+            dryCar.step(1f / 60f, launch, DriveMode.TRACK, tuning)
+            stormCar.step(1f / 60f, launch, DriveMode.TRACK, tuning)
+        }
+
+        // Storm car should emit water spray mist at high speed even during straight acceleration
+        val stormSprayCount = stormCar.smokeParticles.count { it.active && it.isWaterSpray }
+        val drySprayCount = dryCar.smokeParticles.count { it.active && it.isWaterSpray }
+        assertTrue("Thunderstorm at speed must spawn water spray particles (got $stormSprayCount)", stormSprayCount > 0)
+        assertEquals("Clear dry weather must emit zero water spray", 0, drySprayCount)
+
+        // Corner at speed: thunderstorm's reduced wet grip + hydroplaning lowers peak cornering G significantly vs dry asphalt
+        var maxDryLatG = 0f
+        var maxStormLatG = 0f
+        val corner = ControlInputs(throttle = 0.85f, steer = 1f)
+        for (i in 0 until 90) {
+            dryCar.step(1f / 60f, corner, DriveMode.TRACK, tuning)
+            stormCar.step(1f / 60f, corner, DriveMode.TRACK, tuning)
+            maxDryLatG = kotlin.math.max(maxDryLatG, abs(dryCar.gLat))
+            maxStormLatG = kotlin.math.max(maxStormLatG, abs(stormCar.gLat))
+        }
+        assertTrue(
+            "Wet/storm road must reduce peak lateral cornering grip G vs dry tarmac (stormG=$maxStormLatG vs dryG=$maxDryLatG)",
+            maxStormLatG < maxDryLatG * 0.85f
+        )
+    }
+
+    @Test
+    fun sunriseIsBrightAndDefaultSettingsUseThermalBalancedPreset() {
+        val sunrise = AtmospherePreset.SUNRISE
+        assertTrue("Sunrise should be bright golden morning (sunIntensity=${sunrise.sunIntensity})", sunrise.sunIntensity >= 1.65f)
+        assertTrue("Sunrise default elevation should cast clear sunlight (deg=${sunrise.defaultElevationDeg})", sunrise.defaultElevationDeg >= 16f)
+
+        val defaults = GraphicsSettings()
+        assertEquals(WeatherDisaster.CLEAR, defaults.weather)
+        assertEquals(ResolutionScale.BALANCED, defaults.resolutionScale)
+        assertEquals(AtmospherePreset.DUSK, defaults.atmosphere)
+        assertEquals(EnhancedGraphicsPreset.STANDARD, defaults.enhancedPreset)
+        assertFalse(defaults.enhancedGraphicsEnabled)
+        assertTrue(defaults.compactHud)
+    }
+
+    @Test
+    fun customRoadAabbPruningReturnsExactRoadHeightInsideAndZeroOutside() {
+        val curvedRoad = RoadPolyline(
+            id = 77L,
+            points = listOf(Vec2(100f, -40f), Vec2(108f, -80f), Vec2(120f, -120f)),
+            width = RoadType.HIGHWAY.widthMeters,
+            roadType = RoadType.HIGHWAY
+        )
+        val car = CarPhysicsEngine()
+        car.setWorldState(WorldMode.CUSTOM_WORLD, CustomWorldData(roads = listOf(curvedRoad)))
+
+        // Spawn far outside the road's AABB -> ground height is exact 0f
+        car.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+        assertEquals(0f, car.groundHeightUnderCar, 0.0001f)
+
+        // Spawn right on top of the road spline inside its AABB -> ground height equals ROAD_DECK_Y
+        car.resetCar(spawnX = 108f, spawnZ = -80f, spawnYaw = 0f)
+        assertEquals(WorldMeshBuilder.ROAD_DECK_Y, car.groundHeightUnderCar, 0.002f)
+    }
+
+    @Test
+    fun soundPackEngineVxvsBanksAndSfxAndCollisionTriggersWork() {
+        val assetRoots = listOf(
+            File("app/src/main/assets"),
+            File("src/main/assets")
+        ).firstOrNull { it.exists() } ?: error("Could not locate assets folder")
+
+        // Every CarPreset must resolve to a valid VXVS engine soundbank with OggS segments and ON/OFF bands
+        for (preset in CarPreset.entries) {
+            val file = File(assetRoots, preset.engineAudioAsset)
+            assertTrue("Missing engine audio asset for ${preset.name}: ${file.path}", file.exists())
+            val bank = VxvsSoundBank.parse(file.readBytes())
+            assertNotNull("Failed to parse VXVS soundbank for ${preset.name}", bank)
+            assertTrue("${preset.name} must have onLoadBands", bank!!.onLoadBands.isNotEmpty())
+            assertTrue("${preset.name} must have offLoadBands", bank.offLoadBands.isNotEmpty())
+            for ((segId, seg) in bank.segments) {
+                assertTrue("Segment $segId missing OggS magic in ${preset.engineAudioAsset}",
+                    seg.oggBytes.size > 32 &&
+                        seg.oggBytes[0] == 'O'.code.toByte() &&
+                        seg.oggBytes[1] == 'g'.code.toByte() &&
+                        seg.oggBytes[2] == 'g'.code.toByte() &&
+                        seg.oggBytes[3] == 'S'.code.toByte()
+                )
+            }
+            // Verify continuous RPM band coverage across RPM sweep
+            for (rpm in 900..8500 step 400) {
+                val scaled = (rpm * preset.audioRpmScale).coerceIn(bank.minRpm, bank.maxRpm)
+                val maxOnW = bank.onLoadBands.maxOf { b -> b.weightAt(scaled) }
+                val inBounds = maxOnW > 0f || scaled <= bank.onLoadBands.first().fadeInFullRpm || scaled >= bank.onLoadBands.last().fadeOutStartRpm
+                assertTrue("Gap in on-load crossfade at RPM=$scaled for ${preset.name}", inBounds)
+            }
+        }
+
+        // Verify extracted & converted SFX Ogg Vorbis files exist and carry OggS magic
+        val expectedSfx = listOf(
+            "sounds/sfx/sfx_tire_burnout.ogg",
+            "sounds/sfx/sfx_tire_brake_concrete_01.ogg",
+            "sounds/sfx/sfx_tire_roll_asphalt.ogg",
+            "sounds/sfx/sfx_turbo_hiss.ogg",
+            "sounds/sfx/sfx_cop_siren_loop.ogg",
+            "sounds/sfx/sfx_big_impact_1.ogg",
+            "sounds/sfx/sfx_med_impact_1.ogg",
+            "sounds/sfx/sfx_light_impact_1.ogg",
+            "sounds/sfx/sfx_car_land_2.ogg",
+            "sounds/sfx/sfx_hit_barrel_1.ogg",
+            "sounds/sfx/sfx_race_start_single.ogg"
+        )
+        for (rel in expectedSfx) {
+            val f = File(assetRoots, rel)
+            assertTrue("Missing SFX asset $rel", f.exists())
+            val hdr = f.readBytes()
+            assertTrue("$rel invalid OggS header", hdr.size > 32 && hdr[0] == 'O'.code.toByte() && hdr[1] == 'g'.code.toByte())
+        }
+
+        // Verify barrier collision emits & clears pendingCollisionImpact
+        val wall = CustomBuilding(id = 99L, x = 0f, z = -12f, width = 8f, length = 3f, height = 4f, label = "Wall")
+        val car = CarPhysicsEngine()
+        car.setWorldState(WorldMode.CUSTOM_WORLD, CustomWorldData(buildings = listOf(wall)))
+        car.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+        val tuning = TuningParams()
+        var sawImpact = 0f
+        for (i in 0 until 90) {
+            car.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, tuning)
+            val imp = car.consumePendingCollisionImpact()
+            if (imp > sawImpact) sawImpact = imp
+        }
+        assertTrue("Wall impact must trigger collision sound event (sawImpact=$sawImpact)", sawImpact > 0.15f)
+        assertEquals("Consuming impact must reset pending collision to 0", 0f, car.consumePendingCollisionImpact(), 0.0001f)
+    }
+
+    @Test
+    fun terrainSculptingPresetsNormalsRaycastAndJsonRoundTrip() {
+        var terrain = TerrainField.FLAT
+        assertTrue(terrain.isFlat)
+        assertEquals(0f, terrain.sampleHeight(0f, 0f), 0.0001f)
+
+        // Raise a mountain peak at (30, -40)
+        repeat(4) {
+            terrain = terrain.applyBrush(30f, -40f, TerrainBrushMode.RAISE, radius = 36f, strength = 6f)
+        }
+        val peakY = terrain.sampleHeight(30f, -40f)
+        assertTrue("Raised peak must be > 15m (was $peakY)", peakY > 15f)
+
+        // Lower a valley at (-50, 50)
+        repeat(3) {
+            terrain = terrain.applyBrush(-50f, 50f, TerrainBrushMode.LOWER, radius = 32f, strength = 4f)
+        }
+        val valleyY = terrain.sampleHeight(-50f, 50f)
+        assertTrue("Lowered valley must be < -6m (was $valleyY)", valleyY < -6f)
+
+        // Flatten and smooth preserve valid bounds
+        val flattened = terrain.applyBrush(30f, -40f, TerrainBrushMode.FLATTEN, radius = 24f, strength = 5f, flattenTargetY = 8f)
+        assertTrue("Flatten should reduce peak toward target 8m", flattened.sampleHeight(30f, -40f) < peakY)
+        val smoothed = terrain.applyBrush(30f, -40f, TerrainBrushMode.SMOOTH, radius = 30f, strength = 5f)
+        assertTrue(smoothed.sampleHeight(30f, -40f).isFinite())
+
+        // Normal on slope should tilt away from pure (0,1,0)
+        val (nx, ny, nz) = terrain.sampleNormal(45f, -40f)
+        assertTrue("Slope normal X should point downhill (+X) near east flank: nx=$nx", nx > 0.05f)
+        assertTrue("Unit normal length check", abs(nx * nx + ny * ny + nz * nz - 1f) < 0.01f)
+
+        // 3D raycast from above toward the raised peak hits near (30, -40)
+        val rayHit = terrain.rayIntersectXZ(30f, 90f, -40f, 0f, -1f, 0f)
+        assertEquals(30f, rayHit.x, 1.5f)
+        assertEquals(-40f, rayHit.z, 1.5f)
+
+        // Presets produce rich relief and taper to 0 near boundary
+        val mountains = TerrainField.FLAT.applyMountainPreset()
+        assertTrue("Mountain preset maxHeight > 25m", mountains.maxHeight > 25f)
+        assertEquals(0f, mountains.sampleHeight(359.5f, 0f), 0.1f)
+        val hills = TerrainField.FLAT.applyRollingHillsPreset()
+        assertTrue("Hills preset maxHeight > 8m", hills.maxHeight > 8f)
+
+        // Sparse JSON round-trip preserves terrain + bridge properties
+        val bridge = RoadPolyline(
+            id = 301L,
+            points = listOf(Vec2(-60f, 0f), Vec2(60f, 0f)),
+            width = RoadType.HIGHWAY.widthMeters,
+            roadType = RoadType.HIGHWAY,
+            isBridge = true,
+            bridgeHeight = 6.5f
+        )
+        val world = CustomWorldData(roads = listOf(bridge), terrain = terrain)
+        val json = CustomWorldCodec.encodeWorldFile("MountainPass", world)
+        val decoded = CustomWorldCodec.decodeWorldFile(json).getOrThrow().world
+        assertEquals(1, decoded.roads.size)
+        assertTrue("Bridge flag must round-trip in JSON", decoded.roads[0].isBridge)
+        assertEquals(6.5f, decoded.roads[0].bridgeHeight, 0.05f)
+        assertEquals(peakY, decoded.terrain.sampleHeight(30f, -40f), 0.15f)
+        assertEquals(valleyY, decoded.terrain.sampleHeight(-50f, 50f), 0.15f)
+    }
+
+    @Test
+    fun carClimbsSlopedMountainAndDescendsNegativeElevationValley() {
+        var terrain = TerrainField.FLAT
+        // Smooth uphill slope ahead (-Z direction from z = -10 to z = -110)
+        repeat(4) {
+            terrain = terrain.applyBrush(0f, -68f, TerrainBrushMode.RAISE, radius = 64f, strength = 3.5f)
+        }
+        val hillPeak = terrain.sampleHeight(0f, -68f)
+        assertTrue("Hill peak should exceed 10m (was $hillPeak)", hillPeak > 10f)
+
+        val car = CarPhysicsEngine()
+        car.setWorldState(WorldMode.CUSTOM_WORLD, CustomWorldData(terrain = terrain))
+        car.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+        val tuning = TuningParams()
+
+        var maxY = 0f
+        var maxPitchAbs = 0f
+        for (i in 0 until 240) {
+            car.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, tuning)
+            if (car.y > maxY) maxY = car.y
+            if (abs(car.pitchRad) > maxPitchAbs) maxPitchAbs = abs(car.pitchRad)
+        }
+        assertTrue("Car must climb hill above 5m altitude (maxY=$maxY)", maxY > 5.0f)
+        assertTrue("Car suspension must pitch on slope (maxPitch=$maxPitchAbs)", maxPitchAbs > 0.03f)
+
+        // Now test negative-elevation valley: floor must NOT clamp at 0m
+        var valley = TerrainField.FLAT
+        repeat(3) {
+            valley = valley.applyBrush(0f, 0f, TerrainBrushMode.LOWER, radius = 50f, strength = 4f)
+        }
+        val valleyFloor = valley.sampleHeight(0f, 0f)
+        assertTrue("Valley center must be below -4m (was $valleyFloor)", valleyFloor < -4f)
+
+        car.setWorldState(WorldMode.CUSTOM_WORLD, CustomWorldData(terrain = valley))
+        car.resetCar(spawnX = 0f, spawnZ = 0f, spawnYaw = 0f)
+        for (i in 0 until 30) {
+            car.step(1f / 60f, ControlInputs(throttle = 0f), DriveMode.TRACK, tuning)
+        }
+        assertTrue(
+            "Car in valley must settle at negative elevation near $valleyFloor (was ground=${car.groundHeightUnderCar}, y=${car.y})",
+            car.groundHeightUnderCar < -4f && car.y < -3.5f
+        )
+    }
+
+    @Test
+    fun overbridgePassesCleanlyOverGroundRoadForBothLevels() {
+        val groundRoad = RoadPolyline(
+            id = 401L,
+            points = listOf(Vec2(0f, -65f), Vec2(0f, 65f)),
+            width = RoadType.NORMAL.widthMeters,
+            roadType = RoadType.NORMAL,
+            isBridge = false
+        )
+        val overbridge = RoadPolyline(
+            id = 402L,
+            points = listOf(Vec2(-70f, 0f), Vec2(70f, 0f)),
+            width = RoadType.HIGHWAY.widthMeters,
+            roadType = RoadType.HIGHWAY,
+            isBridge = true,
+            bridgeHeight = 6.5f
+        )
+        val roads = listOf(groundRoad, overbridge)
+        val intersections = RoadNetworkGenerator.detectIntersections(roads)
+        assertEquals("Ground road & overbridge must NOT merge into a flat intersection", 0, intersections.size)
+
+        val world = CustomWorldData(roads = roads, intersections = intersections)
+        val tuning = TuningParams()
+
+        // Car 1: Drives underneath bridge along ground road (-Z from z = +35 to z = -35)
+        val underCar = CarPhysicsEngine()
+        underCar.setWorldState(WorldMode.CUSTOM_WORLD, world)
+        underCar.resetCar(spawnX = 0f, spawnZ = 35f, spawnYaw = 0f)
+        var maxUnderY = 0f
+        for (i in 0 until 190) {
+            underCar.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, tuning)
+            if (underCar.y > maxUnderY) maxUnderY = underCar.y
+        }
+        assertTrue("Ground car must pass underneath bridge (z=${underCar.z})", underCar.z < -15f)
+        assertTrue("Ground car must NOT snap up onto 6.5m bridge deck (maxY=$maxUnderY)", maxUnderY < 1.2f)
+
+        // Car 2: Drives onto the overbridge ramp from -X toward +X across the ground road at x=0
+        val bridgeCar = CarPhysicsEngine()
+        bridgeCar.setWorldState(WorldMode.CUSTOM_WORLD, world)
+        bridgeCar.resetCar(spawnX = -64f, spawnZ = 0f, spawnYaw = -PI.toFloat() * 0.5f)
+        var maxBridgeY = 0f
+        for (i in 0 until 210) {
+            bridgeCar.step(1f / 60f, ControlInputs(throttle = 1f), DriveMode.TRACK, tuning)
+            if (bridgeCar.y > maxBridgeY) maxBridgeY = bridgeCar.y
+        }
+        assertTrue("Bridge car must cross over center span toward +X (x=${bridgeCar.x})", bridgeCar.x > 10f)
+        assertTrue("Bridge car must climb onto elevated ~6.5m bridge deck (maxY=$maxBridgeY)", maxBridgeY > 5.0f)
+    }
+
+    @Test
+    fun nightAtmosphereIsMoodyAndLegacyShapesMapCleanly() {
+        val night = AtmospherePreset.NIGHT
+        assertTrue("Night sunIntensity should be dim (was ${night.sunIntensity})", night.sunIntensity <= 0.20f)
+        assertTrue("Night ambient sky must be dark", night.ambientSkyR <= 0.1f && night.ambientSkyG <= 0.1f && night.ambientSkyB <= 0.1f)
+        assertTrue("Night ground tint must be dark", night.groundTintR <= 0.08f && night.groundTintG <= 0.08f && night.groundTintB <= 0.08f)
+
+        assertEquals(BuildingShape.MODERN_GARAGE, CustomWorldCodec.parseBuildingShape("BOX"))
+        assertEquals(BuildingShape.WTC_TWIN_TOWERS, CustomWorldCodec.parseBuildingShape("TWIN_TOWER"))
+        assertEquals(BuildingShape.HOLO_PORTAL, CustomWorldCodec.parseBuildingShape("TOLL_ARCH"))
+        assertEquals(BuildingShape.GRAVITY_SPIRE, CustomWorldCodec.parseBuildingShape("CONTROL_TOWER"))
+        assertEquals(BuildingShape.MODERN_FLAT, CustomWorldCodec.parseBuildingShape("UNKNOWN_SHAPE"))
     }
 }

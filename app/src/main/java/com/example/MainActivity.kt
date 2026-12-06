@@ -2,7 +2,6 @@ package com.example
 
 import android.opengl.GLSurfaceView
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,7 +32,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.EngineAudioSynthesizer
 import com.example.input.TiltSteeringController
+import com.example.physics.CarPreset
 import com.example.physics.ControlScheme
+import com.example.physics.PlayerMode
 import com.example.render.BuilderPreviewData
 import com.example.render.RacingGLRenderer
 import com.example.ui.EnhancedGraphicsOverlay
@@ -49,7 +50,9 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: RacingViewModel by viewModels()
     private lateinit var renderer: RacingGLRenderer
-    private val audioSynth = EngineAudioSynthesizer()
+    private val audioSynth by lazy(LazyThreadSafetyMode.NONE) {
+        EngineAudioSynthesizer(applicationContext)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,11 +69,13 @@ class MainActivity : ComponentActivity() {
             onTelemetryUpdate = { telemetry ->
                 runOnUiThread { viewModel.updateTelemetry(telemetry) }
             },
-            onAudioUpdate = { rpm, throttle, slip ->
-                audioSynth.updateParams(rpm, throttle, slip)
+            onAudioUpdate = { rpm, throttle, slip, speedKmh, isBraking, isAirborne, gearIndex, roadWetness, collisionImpact, landingImpact, propHit ->
+                audioSynth.updateParams(rpm, throttle, slip, speedKmh, isBraking, isAirborne, gearIndex, roadWetness)
+                if (collisionImpact > 0.01f) audioSynth.triggerCollision(collisionImpact)
+                if (landingImpact > 2.4f) audioSynth.triggerLanding(landingImpact)
+                if (propHit) audioSynth.triggerPropHit()
             }
         )
-        renderer.glbModelProvider = { modelId -> viewModel.loadParsedGlbModel(modelId) }
 
         setContent {
             ApexDriveTheme {
@@ -116,29 +121,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val importGlbPackageLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.OpenDocument()
-                ) { uri ->
-                    if (uri == null) return@rememberLauncherForActivityResult
-                    try {
-                        var displayName = uri.lastPathSegment ?: "model.glb"
-                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (idx >= 0 && cursor.moveToFirst()) {
-                                displayName = cursor.getString(idx) ?: displayName
-                            }
-                        }
-                        viewModel.importGlbPackageStream(
-                            openStream = { context.contentResolver.openInputStream(uri) },
-                            fileNameHint = displayName,
-                            dropX = uiState.telemetry.camFocusX,
-                            dropZ = uiState.telemetry.camFocusZ
-                        )
-                    } catch (e: Exception) {
-                        viewModel.reportGlbImportError(e.message ?: "Could not open file.")
-                    }
-                }
-
                 val tiltController = remember(context) {
                     TiltSteeringController(context) { steer ->
                         viewModel.tiltSteer = steer
@@ -155,6 +137,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val displayMetrics = context.resources.displayMetrics
+                val baseSurfaceW = maxOf(displayMetrics.widthPixels, displayMetrics.heightPixels).coerceAtLeast(1280)
+                val baseSurfaceH = minOf(displayMetrics.widthPixels, displayMetrics.heightPixels).coerceAtLeast(720)
+
+                LaunchedEffect(uiState.settings.resolutionScale) {
+                    val scale = uiState.settings.resolutionScale.scale
+                    val refW = if (glView.width > 300) glView.width else baseSurfaceW
+                    val refH = if (glView.height > 200) glView.height else baseSurfaceH
+                    if (scale < 0.99f) {
+                        val scaledW = (((refW * scale).toInt()).coerceAtLeast(480) / 2) * 2
+                        val scaledH = (((refH * scale).toInt()).coerceAtLeast(270) / 2) * 2
+                        glView.holder.setFixedSize(scaledW, scaledH)
+                    } else {
+                        glView.holder.setSizeFromLayout()
+                    }
+                }
+
                 LaunchedEffect(
                     uiState.driveMode,
                     uiState.cameraMode,
@@ -162,11 +161,12 @@ class MainActivity : ComponentActivity() {
                     uiState.tuning,
                     uiState.settings,
                     uiState.isMuted,
+                    uiState.isSirenActive,
+                    uiState.playerMode,
                     uiState.worldMode,
                     uiState.customWorld,
                     uiState.isWorldBuilderOpen,
-                    uiState.selectedBuildingId,
-                    uiState.selectedGlbPlacementId
+                    uiState.selectedBuildingId
                 ) {
                     renderer.driveModeRef.set(uiState.driveMode)
                     renderer.cameraModeRef.set(uiState.cameraMode)
@@ -182,19 +182,17 @@ class MainActivity : ComponentActivity() {
                             null
                         }
                     )
-                    renderer.selectedGlbPlacementRef.set(
-                        if (uiState.isWorldBuilderOpen) {
-                            uiState.customWorld.customModels.firstOrNull { it.id == uiState.selectedGlbPlacementId }
-                        } else {
-                            null
-                        }
-                    )
                     if (!uiState.isWorldBuilderOpen) {
                         renderer.builderPreviewRef.set(BuilderPreviewData())
                     }
                     renderer.isWorldBuilderActive = uiState.isWorldBuilderOpen
                     tiltController.setSensitivity(uiState.tuning.tiltSensitivity)
                     audioSynth.isMuted = uiState.isMuted || uiState.isWorldBuilderOpen
+                    audioSynth.setCarPreset(uiState.tuning.carPreset)
+                    audioSynth.isSirenEnabled = uiState.isSirenActive &&
+                        uiState.tuning.carPreset == CarPreset.FERRARI_F50 &&
+                        uiState.playerMode == PlayerMode.DRIVING &&
+                        !uiState.isWorldBuilderOpen
                 }
 
                 LaunchedEffect(uiState.playerMode, uiState.isWorldBuilderOpen, uiState.equippedWeapon) {
@@ -250,6 +248,15 @@ class MainActivity : ComponentActivity() {
                             onSelectTool = { viewModel.setBuilderTool(it) },
                             onSelectRoadDrawMode = { viewModel.setRoadDrawMode(it) },
                             onSelectRoadType = { viewModel.setRoadType(it) },
+                            onToggleBridgeDrawMode = { viewModel.toggleBridgeDrawMode() },
+                            onSelectTerrainBrushMode = { viewModel.setTerrainBrushMode(it) },
+                            onSetTerrainBrushRadius = { viewModel.setTerrainBrushRadius(it) },
+                            onSetTerrainBrushStrength = { viewModel.setTerrainBrushStrength(it) },
+                            onBeginTerrainStroke = { viewModel.beginTerrainStroke() },
+                            onSculptTerrainAt = { wx, wz, flatY -> viewModel.sculptTerrainAt(wx, wz, flatY) },
+                            onApplyTerrainMountain = { viewModel.applyTerrainPresetMountain() },
+                            onApplyTerrainHills = { viewModel.applyTerrainPresetHills() },
+                            onResetTerrainFlat = { viewModel.resetTerrainFlat() },
                             onToggleSnapRoads = { viewModel.toggleSnapRoads() },
                             onToggleSnapAngle = { viewModel.toggleSnapAngle() },
                             onToggleSnapToGrid = { viewModel.toggleSnapToGrid() },
@@ -257,8 +264,8 @@ class MainActivity : ComponentActivity() {
                             onCycleStepSize = { viewModel.cycleStepSize() },
                             onScreenToGround = { sx, sy, w, h -> renderer.screenToGroundXZ(sx, sy, w, h) },
                             onBuilderPreviewChanged = { preview -> renderer.builderPreviewRef.set(preview) },
-                            onCommitRoadPoints = { points, roadType, preSmoothed ->
-                                viewModel.commitRoadPoints(points, roadType, preSmoothed)
+                            onCommitRoadPoints = { points, roadType, preSmoothed, isBridge ->
+                                viewModel.commitRoadPoints(points, roadType, preSmoothed, isBridge)
                             },
                             onUpgradeRoadAt = { wx, wz -> viewModel.upgradeRoadAt(wx, wz) },
                             onBulldozeAt = { wx, wz -> viewModel.bulldozeAt(wx, wz) },
@@ -274,40 +281,6 @@ class MainActivity : ComponentActivity() {
                             onApplyBuildingPreset = { viewModel.applyBuildingPreset(it) },
                             onUpdateBuildingCustomizer = { viewModel.updateBuildingCustomizer(it) },
                             onDeleteSelectedBuilding = { viewModel.deleteSelectedBuilding() },
-                            onPickGlbPackageFile = {
-                                importGlbPackageLauncher.launch(
-                                    arrayOf(
-                                        "model/gltf-binary",
-                                        "application/zip",
-                                        "application/x-zip-compressed",
-                                        "application/octet-stream",
-                                        "*/*"
-                                    )
-                                )
-                            },
-                            onImportGlbUrl = { url ->
-                                viewModel.importGlbFromUrl(
-                                    rawUrl = url,
-                                    dropX = uiState.telemetry.camFocusX,
-                                    dropZ = uiState.telemetry.camFocusZ
-                                )
-                            },
-                            onTapGlbMap = { wx, wz -> viewModel.tapMapInGlbMode(wx, wz) },
-                            onPlaceActiveGlbAtCenter = {
-                                viewModel.placeActiveGlbAt(uiState.telemetry.camFocusX, uiState.telemetry.camFocusZ)
-                            },
-                            onSelectGlbLibraryModel = { viewModel.selectGlbLibraryModel(it) },
-                            onDeleteGlbLibraryModel = { modelId ->
-                                renderer.releaseCachedGlbModel(modelId)
-                                viewModel.deleteGlbFromLibrary(modelId)
-                            },
-                            onDuplicateSelectedGlb = { viewModel.duplicateSelectedGlb() },
-                            onMoveSelectedGlbTo = { wx, wz -> viewModel.moveSelectedGlbTo(wx, wz) },
-                            onStepSelectedGlbRelative = { fwd, right ->
-                                viewModel.stepSelectedGlbRelative(fwd, right, uiState.telemetry.camYaw)
-                            },
-                            onUpdateSelectedGlb = { viewModel.updateSelectedGlb(it) },
-                            onDeleteSelectedGlb = { viewModel.deleteSelectedGlb() },
                             onSetCarSpawnAt = { wx, wz ->
                                 viewModel.setCarSpawnAt(wx, wz)
                                 renderer.requestSnapToCustomSpawn()
@@ -351,6 +324,7 @@ class MainActivity : ComponentActivity() {
                                 renderer.inputsRef.set(viewModel.buildControlInputs())
                                 renderer.characterInputsRef.set(viewModel.buildCharacterInputs())
                                 renderer.requestReset()
+                                audioSynth.triggerEngineStart()
                             },
                             onOpenTuning = { viewModel.setTuningOpen(true) },
                             onOpenSettings = { viewModel.setSettingsOpen(true) },
@@ -362,6 +336,8 @@ class MainActivity : ComponentActivity() {
                                 viewModel.toggleWorldModeInPlay()
                                 renderer.requestReset()
                             },
+                            onCycleWeather = { viewModel.cycleWeatherDisaster() },
+                            onToggleSiren = { viewModel.toggleSiren() },
                             onCalibrateTilt = { tiltController.calibrateCenter() },
                             onToggleEnterExitCar = {
                                 viewModel.clearAllInputs()
@@ -371,6 +347,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onSummonCar = {
                                 renderer.requestSummonCar(viewModel.uiState.value.tuning.carPreset)
+                                audioSynth.triggerEngineStart()
                             },
                             onLeftSteerChanged = { pressed ->
                                 viewModel.leftPressed = pressed
@@ -468,6 +445,7 @@ class MainActivity : ComponentActivity() {
                             onClose = { viewModel.setSettingsOpen(false) },
                             onUpdateSettings = { viewModel.updateSettings(it) },
                             onSelectAtmosphere = { viewModel.selectAtmosphere(it) },
+                            onSelectWeather = { viewModel.selectWeatherDisaster(it) },
                             onSelectControlScheme = { viewModel.setControlScheme(it) },
                             onUpdateTuning = { viewModel.updateTuning(it) },
                             onToggleAudio = { enabled -> viewModel.setMuted(!enabled) },
@@ -486,6 +464,7 @@ class MainActivity : ComponentActivity() {
                             onClose = { viewModel.setEnhancedGraphicsOpen(false) },
                             onSelectPreset = { viewModel.applyEnhancedGraphicsPreset(it) },
                             onSelectAtmosphere = { viewModel.selectAtmosphere(it) },
+                            onSelectWeather = { viewModel.selectWeatherDisaster(it) },
                             onUpdateSettings = { viewModel.updateSettings(it) }
                         )
                     }

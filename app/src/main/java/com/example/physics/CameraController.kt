@@ -36,6 +36,8 @@ class CameraController {
     // World Builder 3D Moving View state
     var builderPivotX: Float = 0f
         private set
+    var builderPivotY: Float = 0f
+        private set
     var builderPivotZ: Float = -18f
         private set
     var builderYaw: Float = 0.45f
@@ -85,17 +87,27 @@ class CameraController {
         builderPivotZ = (builderPivotZ - rightZ * dxPx * speedScale + fwdZ * dyPx * speedScale).coerceIn(-5000f, 5000f)
     }
 
-    fun stepBuilderRelative(forwardMeters: Float, rightMeters: Float) {
+    fun stepBuilderRelative(
+        forwardMeters: Float,
+        rightMeters: Float,
+        terrain: TerrainField = TerrainField.FLAT
+    ) {
         val rightX = cos(builderYaw)
         val rightZ = -sin(builderYaw)
         val fwdX = -sin(builderYaw)
         val fwdZ = -cos(builderYaw)
         builderPivotX = (builderPivotX + fwdX * forwardMeters + rightX * rightMeters).coerceIn(-5000f, 5000f)
         builderPivotZ = (builderPivotZ + fwdZ * forwardMeters + rightZ * rightMeters).coerceIn(-5000f, 5000f)
-        stepBuilder(0.016f, 0f, 0f, 1f, false)
+        stepBuilder(0.016f, 0f, 0f, 1f, false, terrain)
     }
 
-    fun screenToGroundXZ(screenX: Float, screenY: Float, viewW: Float, viewH: Float): Vec2 {
+    fun screenToGroundXZ(
+        screenX: Float,
+        screenY: Float,
+        viewW: Float,
+        viewH: Float,
+        terrain: TerrainField = TerrainField.FLAT
+    ): Vec2 {
         val w = viewW.coerceAtLeast(1f)
         val h = viewH.coerceAtLeast(1f)
         val aspect = w / h
@@ -136,10 +148,7 @@ class CameraController {
         val dirY = min(-0.045f, dy / dLen)
         val dirZ = dz / dLen
 
-        val t = (-camY / dirY).coerceIn(1f, 3500f)
-        val wx = (camX + dirX * t).coerceIn(-5000f, 5000f)
-        val wz = (camZ + dirZ * t).coerceIn(-5000f, 5000f)
-        return Vec2(wx, wz)
+        return terrain.rayIntersectXZ(camX, camY, camZ, dirX, dirY, dirZ)
     }
 
     fun stepBuilder(
@@ -147,7 +156,8 @@ class CameraController {
         orbitDragX: Float,
         orbitDragY: Float,
         zoomFactor: Float,
-        snapNow: Boolean
+        snapNow: Boolean,
+        terrain: TerrainField = TerrainField.FLAT
     ) {
         val dt = rawDt.coerceIn(0.001f, 0.05f)
         if (snapNow) {
@@ -162,6 +172,9 @@ class CameraController {
             }
         }
 
+        val groundY = terrain.sampleHeight(builderPivotX, builderPivotZ)
+        builderPivotY = groundY
+
         val pitchRad = Math.toRadians(builderPitchDeg.toDouble()).toFloat()
         val horiz = builderDist * cos(pitchRad)
         val vert = builderDist * sin(pitchRad)
@@ -169,10 +182,10 @@ class CameraController {
         val viewFwdZ = -cos(builderYaw)
 
         camX = builderPivotX - viewFwdX * horiz
-        camY = max(2.0f, 1.0f + vert)
+        camY = max(groundY + 2.2f, groundY + 1.0f + vert)
         camZ = builderPivotZ - viewFwdZ * horiz
         lookX = builderPivotX
-        lookY = 0.8f
+        lookY = groundY + 0.8f
         lookZ = builderPivotZ
         fov += (56f - fov) * min(1f, 8f * dt)
     }

@@ -156,7 +156,7 @@ class CharacterPhysicsEngine {
 
         x = spawnX
         z = spawnZ
-        y = max(0f, car.sampleSurfaceHeight(x, z, maxStepUpY = car.y + 2.0f))
+        y = car.sampleSurfaceHeight(x, z, maxStepUpY = car.y + 2.0f)
         yaw = car.yaw
         vx = 0f
         vz = 0f
@@ -312,8 +312,8 @@ class CharacterPhysicsEngine {
         z += vz * dt
         speed = sqrt(vx * vx + vz * vz)
 
-        // 3. Ramps, custom roads, GLB map surfaces, jump & gravity
-        val groundH = max(0f, car.sampleSurfaceHeight(x, z, maxStepUpY = y + 1.85f))
+        // 3. Ramps, custom 3D terrains, overbridges, jump & gravity
+        val groundH = car.sampleSurfaceHeight(x, z, maxStepUpY = y + 1.85f)
         val isGrounded = y <= groundH + 0.04f && vy <= 0.15f
         if (inputs.jumpTrigger && isGrounded) {
             vy = 6.2f
@@ -337,7 +337,7 @@ class CharacterPhysicsEngine {
         muzzleWorldZ = z + fwdZ * 0.62f + rightZ * 0.18f
 
         // 4. Collisions with barriers, parked Ferrari F50 chassis, and props
-        val hitWall = resolveBarrierCollisions(car.activeBarriers)
+        val hitWall = resolveBarrierCollisions(car.activeBarriers, car)
         val hitCar = resolveCarCollision(car)
         resolvePropCollisions(car.activeProps)
         if ((hitWall || hitCar) && speed > 4.0f && collisionReactionCooldown <= 0f) {
@@ -571,14 +571,17 @@ class CharacterPhysicsEngine {
             var hitProp: DynamicProp? = null
 
             // Check walls / barriers
+            val terrain = if (car.worldMode == WorldMode.CUSTOM_WORLD) car.customWorld.terrain else TerrainField.FLAT
             for (b in car.activeBarriers) {
-                val t = intersectRayBoxXZ(originX, originY, originZ, dirX, dirY, dirZ, b.x, b.z, b.halfW, b.halfL, b.height)
+                val baseY = terrain.sampleHeight(b.x, b.z)
+                val t = intersectRayBoxXZ(originX, originY, originZ, dirX, dirY, dirZ, b.x, b.z, b.halfW, b.halfL, baseY, b.height)
                 if (t > 0f && t < bestT) {
                     bestT = t
                 }
             }
             for (b in car.customWorld.buildings) {
-                val t = intersectRayBoxXZ(originX, originY, originZ, dirX, dirY, dirZ, b.x, b.z, b.width * 0.5f, b.length * 0.5f, b.height)
+                val baseY = terrain.sampleHeight(b.x, b.z)
+                val t = intersectRayBoxXZ(originX, originY, originZ, dirX, dirY, dirZ, b.x, b.z, b.width * 0.5f, b.length * 0.5f, baseY, b.height)
                 if (t > 0f && t < bestT) {
                     bestT = t
                 }
@@ -694,7 +697,7 @@ class CharacterPhysicsEngine {
             g.y += g.vy * dt
             g.z += g.vz * dt
 
-            val ground = max(0f, car.sampleSurfaceHeight(g.x, g.z, maxStepUpY = g.y + 1.5f)) + 0.08f
+            val ground = car.sampleSurfaceHeight(g.x, g.z, maxStepUpY = g.y + 1.5f) + 0.08f
             if (g.y <= ground) {
                 g.y = ground
                 if (g.vy < -1.0f) {
@@ -818,9 +821,10 @@ class CharacterPhysicsEngine {
         ox: Float, oy: Float, oz: Float,
         dx: Float, dy: Float, dz: Float,
         bx: Float, bz: Float,
-        halfW: Float, halfL: Float, height: Float
+        halfW: Float, halfL: Float,
+        baseY: Float, height: Float
     ): Float {
-        if (oy > height + 0.5f && dy >= 0f) return -1f
+        if (oy > baseY + height + 0.5f && dy >= 0f) return -1f
         val minX = bx - halfW; val maxX = bx + halfW
         val minZ = bz - halfL; val maxZ = bz + halfL
         val invDx = if (abs(dx) > 1e-5f) 1f / dx else 1e5f
@@ -834,7 +838,7 @@ class CharacterPhysicsEngine {
         if (tmax < 0.2f || tmin > tmax) return -1f
         val t = if (tmin > 0.2f) tmin else tmax
         val hitY = oy + dy * t
-        return if (hitY in -0.2f..(height + 0.2f)) t else -1f
+        return if (hitY in (baseY - 0.2f)..(baseY + height + 0.2f)) t else -1f
     }
 
     private fun setUpperBodyAction(state: CharacterAnimState, durationSec: Float) {
@@ -877,10 +881,13 @@ class CharacterPhysicsEngine {
         return false
     }
 
-    private fun resolveBarrierCollisions(barriers: List<SolidBarrier>): Boolean {
+    private fun resolveBarrierCollisions(barriers: List<SolidBarrier>, car: CarPhysicsEngine): Boolean {
         var collided = false
+        val cw = car.customWorld
+        val isCustom = car.worldMode == WorldMode.CUSTOM_WORLD && !cw.terrain.isFlat
         for (b in barriers) {
-            if (y > b.height + 0.1f) continue
+            val baseY = if (isCustom) cw.terrain.sampleHeight(b.x, b.z) else 0f
+            if (y > baseY + b.height + 0.1f || y + 1.6f < baseY) continue
             val dx = x - b.x
             val dz = z - b.z
             val cosB = cos(b.yawRad)

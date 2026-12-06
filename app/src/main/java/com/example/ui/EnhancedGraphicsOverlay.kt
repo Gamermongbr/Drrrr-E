@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.example.physics.AtmospherePreset
 import com.example.physics.EnhancedGraphicsPreset
 import com.example.physics.GraphicsSettings
+import com.example.physics.WeatherDisaster
 import com.example.ui.theme.ApexCyan
 import com.example.ui.theme.ApexOrange
 import com.example.ui.theme.BorderSubtle
@@ -72,6 +73,7 @@ fun EnhancedGraphicsOverlay(
     onClose: () -> Unit,
     onSelectPreset: (EnhancedGraphicsPreset) -> Unit,
     onSelectAtmosphere: (AtmospherePreset) -> Unit,
+    onSelectWeather: (WeatherDisaster) -> Unit,
     onUpdateSettings: ((GraphicsSettings) -> GraphicsSettings) -> Unit
 ) {
     BackHandler(onBack = onClose)
@@ -370,6 +372,54 @@ fun EnhancedGraphicsOverlay(
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = if (selected) CrispWhite else MutedSlate
+                                )
+                            }
+                        }
+                    }
+
+                    // Weather & Disaster selector (Rain, Disaster Storm, Clear)
+                    EnhSectionHeader("DISASTER & WEATHER CONDITIONS")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        WeatherDisaster.entries.forEach { w ->
+                            val selected = settings.weather == w
+                            val accent = when (w) {
+                                WeatherDisaster.CLEAR -> MutedSlate
+                                WeatherDisaster.RAIN -> ApexCyan
+                                WeatherDisaster.THUNDERSTORM -> SignalAmber
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) accent.copy(alpha = 0.22f) else ElevatedCard)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) accent else BorderSubtle,
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable { onSelectWeather(w) }
+                                    .padding(horizontal = 10.dp)
+                                    .testTag("enhanced_weather_${w.name.lowercase()}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.WaterDrop,
+                                    contentDescription = null,
+                                    tint = if (selected) accent else MutedSlate,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = w.shortLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (selected) CrispWhite else MutedSlate,
+                                    maxLines = 1
                                 )
                             }
                         }
